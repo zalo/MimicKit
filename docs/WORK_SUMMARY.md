@@ -78,3 +78,22 @@ Serve `web/` and open `smp.html?mode=<mode>`:
 - Recovery from the back under repeated strong shoves improved less than the other cases.
 - AMP steering baselines were trained for comparison; further AMP runs with the same additions (state history, Muon) are paused.
 - The touch joystick of the steering modes is untested, and the spin kick modes have no push buttons in their panel.
+
+## Live demos
+
+The demos are deployed to GitHub Pages from this branch by `.github/workflows/deploy-pages.yml`, on top of the demo of the `ovphysx-engine` branch: https://zalo.github.io/MimicKit/demos.html
+
+## Papers and posts that the work builds on
+
+- **SuperMimic** (Liao et al., CoRL 2026, https://supermimic.github.io): the world-model tracker that everything else is trained on.
+- **SuperGPC** (Dollhouse Robotics, https://www.dollhouserobots.com/posts/super-gpc): the tracker, prior and adapter structure, the FSQ bottleneck, and the KL-regularized adapters.
+- **Finite Scalar Quantization** (Mentzer et al., 2023): the discrete codes between the reference motion and the decoder.
+- **DoRA** (Liu et al., 2024) and **FiLM** (Perez et al., 2018): the task-conditioned low-rank adapters on the prior.
+- **PPO** (Schulman et al., 2017): training the adapters.
+- **DAgger** (Ross et al., 2011): distilling the adapter into an MLP, and keeping the prior on states that it visits itself.
+- **Muon** (Jordan et al., https://kellerjordan.github.io/posts/muon/): the optimizer of the tracker.
+- **Success-Guided Sampling** (https://sgs-rl.github.io): the frontier mode of the return-based reset sampler.
+- **DeepMimic** (Peng et al., 2018): the environment, rewards, and reference state initialization.
+- **Dynamics randomization** (Peng et al., 2018, "Sim-to-Real Transfer of Robotic Control with Dynamics Randomization"): the technique that closed the gap between Isaac Gym and the browser.
+- **SMP** (Mu et al., SIGGRAPH 2026): the spin kick model and its prior.
+- **AMP** (Peng et al., 2021) and **ASE** (Peng et al., 2022): the baselines that the steering controller was compared with.
