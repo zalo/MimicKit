@@ -268,6 +268,7 @@ class ASEAgent(amp_agent.AMPAgent):
         torch_util.scale_torch_dict(1.0 / steps, info)
         return info
     
+    @torch.compile
     def _compute_actor_loss(self, batch):
         norm_obs = self._obs_norm.normalize(batch["obs"])
         norm_a = self._a_norm.normalize(batch["action"])
@@ -276,13 +277,12 @@ class ASEAgent(amp_agent.AMPAgent):
         rand_action_mask = batch["rand_action_mask"]
         latents = batch["latents"]
 
-        # loss should only be computed using samples with random actions
+        # loss should only be computed using samples with random actions,
+        # the samples are masked instead of indexed to keep the tensor shapes static
         rand_action_mask = (rand_action_mask == 1.0)
-        norm_obs = norm_obs[rand_action_mask]
-        norm_a = norm_a[rand_action_mask]
-        old_a_logp = old_a_logp[rand_action_mask]
-        adv = adv[rand_action_mask]
-        latents = latents[rand_action_mask]
+        num_rand_actions = torch.sum(rand_action_mask)
+        def masked_mean(x): 
+            return torch.sum(torch.where(rand_action_mask, x, 0.0)) / num_rand_actions
 
         a_dist = self._model.eval_actor(norm_obs, latents)
         a_logp = a_dist.log_prob(norm_a)
@@ -291,11 +291,11 @@ class ASEAgent(amp_agent.AMPAgent):
         actor_loss0 = adv * a_ratio
         actor_loss1 = adv * torch.clamp(a_ratio, 1.0 - self._ppo_clip_ratio, 1.0 + self._ppo_clip_ratio)
         actor_loss = torch.minimum(actor_loss0, actor_loss1)
-        actor_loss = -torch.mean(actor_loss)
+        actor_loss = -masked_mean(actor_loss)
         
         clip_frac = (torch.abs(a_ratio - 1.0) > self._ppo_clip_ratio).type(torch.float)
-        clip_frac = torch.mean(clip_frac)
-        imp_ratio = torch.mean(a_ratio)
+        clip_frac = masked_mean(clip_frac)
+        imp_ratio = masked_mean(a_ratio)
         
         info = {
             "actor_loss": actor_loss,
@@ -306,25 +306,25 @@ class ASEAgent(amp_agent.AMPAgent):
         if (self._action_bound_weight != 0):
             action_bound_loss = self._compute_action_bound_loss(a_dist)
             if (action_bound_loss is not None):
-                action_bound_loss = torch.mean(action_bound_loss)
+                action_bound_loss = masked_mean(action_bound_loss)
                 actor_loss += self._action_bound_weight * action_bound_loss
                 info["action_bound_loss"] = action_bound_loss.detach()
 
         if (self._action_entropy_weight != 0):
             action_entropy = a_dist.entropy()
-            action_entropy = torch.mean(action_entropy)
+            action_entropy = masked_mean(action_entropy)
             actor_loss += -self._action_entropy_weight * action_entropy
             info["action_entropy"] = action_entropy.detach()
         
         if (self._action_reg_weight != 0):
             action_reg_loss = a_dist.param_reg()
-            action_reg_loss = torch.mean(action_reg_loss)
+            action_reg_loss = masked_mean(action_reg_loss)
             actor_loss += self._action_reg_weight * action_reg_loss
             info["action_reg_loss"] = action_reg_loss.detach()
 
         if (self._diversity_weight != 0):
             diversity_loss = self._compute_diversity_loss(norm_obs, a_dist, latents)
-            diversity_loss = torch.mean(diversity_loss)
+            diversity_loss = masked_mean(diversity_loss)
             actor_loss += self._diversity_weight * diversity_loss
             info["diversity_loss"] = diversity_loss.detach()
         

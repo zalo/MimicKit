@@ -1,0 +1,7 @@
+--num_envs 4096
+
+--engine_config data/engines/isaac_gym_engine.yaml
+--env_config data/envs/gpc_steering_humanoid_env.yaml
+--agent_config data/agents/gpc_adapter_humanoid_agent.yaml
+
+--out_dir output/gpc_adapter_steering/

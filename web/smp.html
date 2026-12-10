@@ -1,0 +1,1747 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MimicKit - SMP Humanoid</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #1a1a2e; overflow: hidden; font-family: 'Segoe UI', sans-serif; }
+canvas { display: block; }
+#overlay {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(26,26,46,0.95); z-index: 10;
+    flex-direction: column; color: #e0e0ff;
+}
+#overlay h1 { font-size: 2em; margin-bottom: 0.5em; }
+#overlay .status { font-size: 1.1em; opacity: 0.8; margin-top: 0.5em; }
+#overlay .spinner {
+    width: 40px; height: 40px; border: 4px solid rgba(255,255,255,0.15);
+    border-top-color: #7c83ff; border-radius: 50%; animation: spin 0.8s linear infinite;
+    margin: 1em;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+#hud {
+    position: absolute; top: 12px; left: 16px; color: #b0b0d0;
+    font-size: 13px; line-height: 1.6; pointer-events: none; z-index: 5;
+}
+#hud .title { font-size: 15px; font-weight: 600; color: #d0d0ff; }
+#hud .task { color: #ffcc88; }
+#controlsHud {
+    position: absolute; bottom: 16px; left: 16px; color: rgba(200,200,240,0.7);
+    font-size: 12px; line-height: 1.8; pointer-events: none; z-index: 5; display: none;
+}
+#joystickZone {
+    position: absolute; bottom: 40px; left: 40px; width: 140px; height: 140px;
+    z-index: 6; display: none; touch-action: none;
+}
+#joystickBase {
+    position: absolute; width: 140px; height: 140px; border-radius: 50%;
+    background: rgba(255,255,255,0.12); border: 2px solid rgba(255,255,255,0.25);
+}
+#joystickKnob {
+    position: absolute; width: 50px; height: 50px; border-radius: 50%;
+    background: rgba(255,255,255,0.35); left: 45px; top: 45px; pointer-events: none;
+}
+</style>
+</head>
+<body>
+
+<div id="overlay">
+    <h1>MimicKit SMP Demo</h1>
+    <div class="spinner"></div>
+    <div class="status" id="loadStatus">Initializing...</div>
+</div>
+
+<div id="hud">
+    <div class="title">SMP Humanoid - <span id="modeDisplay">Location</span></div>
+    <div id="fpsDisplay">FPS: --</div>
+    <div id="taskInfo" class="task">—</div>
+</div>
+
+<div id="controlsHud">
+    <div><b>WASD / arrows</b> — walk, relative to the camera</div>
+    <div><b>Shift</b> — run</div>
+    <div><b>P</b> — push, <b>K</b> — knock down</div>
+    <div><b>Drag</b> — rotate camera, <b>scroll</b> — zoom</div>
+</div>
+<div id="joystickZone"><div id="joystickBase"><div id="joystickKnob"></div></div></div>
+
+<!-- ONNX Runtime — webgpu bundle so iOS Safari (17.4+) and modern desktop browsers can use the GPU -->
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.webgpu.min.js"></script>
+<!-- MJCF parser - identical to index.html (kept inline for single-file deploy) -->
+<script>
+function _normalize(v) {
+    const n = Math.sqrt(v.reduce((s, x) => s + x * x, 0));
+    return n < 1e-12 ? v : v.map(x => x / n);
+}
+function _cross(a, b) {
+    return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+}
+function _dot(a, b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+function _getRotationQuat(from, to) {
+    const u = _normalize(from), v = _normalize(to);
+    const d = _dot(u, v);
+    if (d > 1 - 1e-6) return [0, 0, 0, 1];
+    if (d < 1e-6 - 1) {
+        let axis = _cross([1,0,0], u);
+        if (_dot(axis, axis) < 1e-6) axis = _cross([0,1,0], u);
+        axis = _normalize(axis);
+        return [axis[0], axis[1], axis[2], 0];
+    }
+    const c = _cross(u, v);
+    const s = Math.sqrt((1 + d) * 2), inv = 1 / s;
+    const q = [c[0]*inv, c[1]*inv, c[2]*inv, 0.5*s];
+    const qn = Math.sqrt(q.reduce((s, x) => s + x * x, 0));
+    return q.map(x => x / qn);
+}
+function _quatRotate(q, v) {
+    const qv = [q[0],q[1],q[2]], qw = q[3];
+    const t = [2*(qv[1]*v[2]-qv[2]*v[1]), 2*(qv[2]*v[0]-qv[0]*v[2]), 2*(qv[0]*v[1]-qv[1]*v[0])];
+    return [v[0]+qw*t[0]+qv[1]*t[2]-qv[2]*t[1],
+            v[1]+qw*t[1]+qv[2]*t[0]-qv[0]*t[2],
+            v[2]+qw*t[2]+qv[0]*t[1]-qv[1]*t[0]];
+}
+function _mat33ToQuat(cols) {
+    const [m00,m10,m20] = cols[0], [m01,m11,m21] = cols[1], [m02,m12,m22] = cols[2];
+    const tr = m00 + m11 + m22;
+    let x, y, z, w;
+    if (tr >= 0) {
+        const h = Math.sqrt(tr + 1); w = 0.5*h; const f = 0.5/h;
+        x = (m21-m12)*f; y = (m02-m20)*f; z = (m10-m01)*f;
+    } else {
+        let i = 0;
+        if (m11 > m00) i = 1;
+        if (m22 > [m00,m11,m22][i]) i = 2;
+        if (i === 0) {
+            const h = Math.sqrt(m00-m11-m22+1); x = 0.5*h; const f = 0.5/h;
+            y = (m01+m10)*f; z = (m20+m02)*f; w = (m21-m12)*f;
+        } else if (i === 1) {
+            const h = Math.sqrt(m11-m22-m00+1); y = 0.5*h; const f = 0.5/h;
+            z = (m12+m21)*f; x = (m01+m10)*f; w = (m02-m20)*f;
+        } else {
+            const h = Math.sqrt(m22-m00-m11+1); z = 0.5*h; const f = 0.5/h;
+            x = (m20+m02)*f; y = (m12+m21)*f; w = (m10-m01)*f;
+        }
+    }
+    const q = [x,y,z,w], n = Math.sqrt(q.reduce((s,v)=>s+v*v,0));
+    return q.map(v => v/n);
+}
+function _computeJointFrame(jointAxes) {
+    const axisMap = [0, 1, 2];
+    const n = jointAxes.length;
+    if (n === 0) return { q: [0,0,0,1], axisMap };
+    if (n === 1) return { q: _getRotationQuat([1,0,0], jointAxes[0]), axisMap };
+    const Q = _getRotationQuat(jointAxes[0], [1,0,0]);
+    const b = _normalize(_quatRotate(Q, jointAxes[1]));
+    if (n === 2) {
+        if (Math.abs(_dot(b,[0,1,0])) > Math.abs(_dot(b,[0,0,1]))) {
+            axisMap[1] = 1;
+            const c = _normalize(_cross(jointAxes[0], jointAxes[1]));
+            return { q: _mat33ToQuat([_normalize(jointAxes[0]), _normalize(jointAxes[1]), c]), axisMap };
+        } else {
+            axisMap[1] = 2; axisMap[2] = 1;
+            const c = _normalize(_cross(jointAxes[1], jointAxes[0]));
+            return { q: _mat33ToQuat([_normalize(jointAxes[0]), c, _normalize(jointAxes[1])]), axisMap };
+        }
+    }
+    if (Math.abs(_dot(b,[0,1,0])) > Math.abs(_dot(b,[0,0,1]))) {
+        axisMap[1] = 1; axisMap[2] = 2;
+        return { q: _mat33ToQuat([_normalize(jointAxes[0]), _normalize(jointAxes[1]), _normalize(jointAxes[2])]), axisMap };
+    } else {
+        axisMap[1] = 2; axisMap[2] = 1;
+        return { q: _mat33ToQuat([_normalize(jointAxes[0]), _normalize(jointAxes[2]), _normalize(jointAxes[1])]), axisMap };
+    }
+}
+function _parseVec(s, n) {
+    if (!s) return null;
+    const parts = s.trim().split(/\s+/).map(Number);
+    return n ? parts.slice(0, n) : parts;
+}
+function parseMJCF(xmlText, opts = {}) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(xmlText, 'text/xml');
+    const root = doc.documentElement;
+
+    let fixedBodies = opts.fixedBodies;
+    if (!fixedBodies) {
+        fixedBodies = new Set();
+        const scan = (el, isRoot) => {
+            if (!isRoot) {
+                const hinges = [...el.querySelectorAll(':scope > joint')].filter(
+                    j => (j.getAttribute('type') || 'hinge') !== 'free');
+                const freeJ = el.querySelector(':scope > freejoint');
+                if (!hinges.length && !freeJ) fixedBodies.add(el.getAttribute('name'));
+            }
+            for (const child of el.querySelectorAll(':scope > body')) scan(child, false);
+        };
+        for (const b of root.querySelector('worldbody').querySelectorAll(':scope > body'))
+            scan(b, true);
+    }
+
+    const actuatorMap = {};
+    const actuatorOrder = [];
+    const actuatorSec = root.querySelector('actuator');
+    if (actuatorSec) {
+        for (const mot of actuatorSec.querySelectorAll('motor')) {
+            const jname = mot.getAttribute('joint');
+            if (!jname) continue;
+            const gear = parseFloat(mot.getAttribute('gear') || '1');
+            const frc = _parseVec(mot.getAttribute('actuatorfrcrange'), 2);
+            const maxForce = frc ? Math.max(Math.abs(frc[0]), Math.abs(frc[1])) : gear;
+            actuatorMap[jname] = { gear, maxForce };
+            actuatorOrder.push(jname);
+        }
+    }
+
+    const bodies = [], joints = [], fixedJoints = [];
+    function processBody(el, parentName, parentWorldPos) {
+        const name = el.getAttribute('name');
+        const localPos = _parseVec(el.getAttribute('pos'), 3) || [0,0,0];
+        const worldPos = localPos.map((v, i) => parentWorldPos[i] + v);
+        const geoms = [];
+        for (const ge of el.querySelectorAll(':scope > geom')) {
+            const g = { name: ge.getAttribute('name') || name, type: ge.getAttribute('type') || 'sphere' };
+            g.pos = _parseVec(ge.getAttribute('pos'), 3) || [0,0,0];
+            if (ge.getAttribute('size')) g.size = _parseVec(ge.getAttribute('size'));
+            if (g.type === 'sphere') g.radius = g.size[0];
+            else if (g.type === 'capsule') {
+                g.radius = g.size[0];
+                if (ge.getAttribute('fromto')) g.fromto = _parseVec(ge.getAttribute('fromto'), 6);
+            } else if (g.type === 'box') {
+                g.halfExtents = g.size.slice(0, 3);
+            } else if (g.type === 'cylinder') {
+                g.radius = g.size[0];
+                if (g.size.length > 1) g.halfHeight = g.size[1];
+                if (ge.getAttribute('fromto')) {
+                    g.fromto = _parseVec(ge.getAttribute('fromto'), 6);
+                    const ft = g.fromto;
+                    g.halfHeight = Math.sqrt((ft[3]-ft[0])**2+(ft[4]-ft[1])**2+(ft[5]-ft[2])**2) / 2;
+                }
+                if (!g.halfHeight) g.halfHeight = 0.1;
+            }
+            g.density = parseFloat(ge.getAttribute('density') || '1000');
+            geoms.push(g);
+        }
+        const PI = Math.PI;
+        function geomMassAndCenter(g) {
+            let volume = 0, center = g.pos.slice();
+            if (g.type === 'sphere') volume = (4/3) * PI * g.radius ** 3;
+            else if (g.type === 'capsule' && g.fromto) {
+                const ft = g.fromto, r = g.radius;
+                const halfH = Math.sqrt((ft[3]-ft[0])**2+(ft[4]-ft[1])**2+(ft[5]-ft[2])**2) / 2;
+                volume = PI * r*r * (2*halfH) + (4/3) * PI * r**3;
+                center = [(ft[0]+ft[3])/2, (ft[1]+ft[4])/2, (ft[2]+ft[5])/2];
+            } else if (g.type === 'capsule') {
+                const r = g.radius, hh = g.size.length > 1 ? g.size[1] : 0.1;
+                volume = PI * r*r * (2*hh) + (4/3) * PI * r**3;
+            } else if (g.type === 'box') {
+                const he = g.halfExtents || g.size.slice(0,3);
+                volume = 8 * he[0] * he[1] * he[2];
+            } else if (g.type === 'cylinder') {
+                const r = g.radius, hh = g.halfHeight || 0.1;
+                volume = PI * r*r * (2*hh);
+                if (g.fromto) {
+                    const ft = g.fromto;
+                    center = [(ft[0]+ft[3])/2, (ft[1]+ft[4])/2, (ft[2]+ft[5])/2];
+                }
+            }
+            return { mass: volume * g.density, center, volume };
+        }
+        function capsuleInertia(g) {
+            const ft = g.fromto, r = g.radius;
+            const dx = ft[3]-ft[0], dy = ft[4]-ft[1], dz = ft[5]-ft[2];
+            const L = Math.sqrt(dx*dx+dy*dy+dz*dz);
+            const halfH = L / 2;
+            const cylVol = PI * r*r * L;
+            const cylM = cylVol * g.density;
+            const sphVol = (4/3) * PI * r**3;
+            const sphM = sphVol * g.density;
+            const cylIaxial = cylM * r*r / 2;
+            const cylIperp = cylM * (3*r*r + L*L) / 12;
+            const sphIaxial = 2 * sphM * r*r / 5;
+            const sphIperp = sphIaxial + sphM * (3*r/8 + halfH)**2;
+            const Iaxial = cylIaxial + sphIaxial;
+            const Iperp = cylIperp + sphIperp;
+            if (L < 1e-10) return [Iperp, Iperp, Iperp];
+            const ax = [dx/L, dy/L, dz/L];
+            return [Iperp + (Iaxial - Iperp)*ax[0]*ax[0], Iperp + (Iaxial - Iperp)*ax[1]*ax[1], Iperp + (Iaxial - Iperp)*ax[2]*ax[2]];
+        }
+        let totalMass = 0;
+        let com = [0, 0, 0];
+        const geomData = geoms.map(g => { const { mass, center } = geomMassAndCenter(g); return { g, mass, center }; });
+        for (const { mass, center } of geomData) { com[0] += mass*center[0]; com[1] += mass*center[1]; com[2] += mass*center[2]; totalMass += mass; }
+        if (totalMass > 0) com = com.map(c => c / totalMass);
+        let inertia = [0, 0, 0];
+        for (const { g, mass, center } of geomData) {
+            let Ii;
+            if (g.type === 'sphere') { const I = (2/5)*mass*g.radius**2; Ii = [I, I, I]; }
+            else if (g.type === 'capsule' && g.fromto) Ii = capsuleInertia(g);
+            else if (g.type === 'box') {
+                const he = g.halfExtents || g.size.slice(0,3);
+                const a=2*he[0], b=2*he[1], c=2*he[2];
+                Ii = [mass*(b*b+c*c)/12, mass*(a*a+c*c)/12, mass*(a*a+b*b)/12];
+            } else if (g.type === 'cylinder') {
+                const r = g.radius, hh = g.halfHeight || 0.015;
+                const Iaxial = mass*r*r/2;
+                const Iperp = mass*(3*r*r + (2*hh)**2)/12;
+                if (g.fromto) {
+                    const ft = g.fromto, L = 2*hh;
+                    const ddx = ft[3]-ft[0], ddy = ft[4]-ft[1], ddz = ft[5]-ft[2];
+                    if (L > 1e-10) { const ax = [ddx/L, ddy/L, ddz/L]; Ii = [Iperp+(Iaxial-Iperp)*ax[0]*ax[0], Iperp+(Iaxial-Iperp)*ax[1]*ax[1], Iperp+(Iaxial-Iperp)*ax[2]*ax[2]]; }
+                    else Ii = [Iperp, Iperp, Iaxial];
+                } else Ii = [Iperp, Iperp, Iaxial];
+            } else Ii = [0,0,0];
+            const dx = center[0]-com[0], dy = center[1]-com[1], dz = center[2]-com[2];
+            inertia[0] += Ii[0] + mass*(dy*dy+dz*dz);
+            inertia[1] += Ii[1] + mass*(dx*dx+dz*dz);
+            inertia[2] += Ii[2] + mass*(dx*dx+dy*dy);
+        }
+        bodies.push({ name, parent: parentName, pos: worldPos, localPos, geoms, mass: totalMass, inertia, com });
+        const jointEls = [...el.querySelectorAll(':scope > joint')].filter(
+            j => (j.getAttribute('type') || 'hinge') !== 'free' && j.tagName !== 'freejoint');
+        if (fixedBodies.has(name)) {
+            fixedJoints.push({ name: name+'_fixed', parent_body: parentName, child_body: name, localPos0: localPos });
+        } else if (jointEls.length && parentName !== null) {
+            const axesData = [], jointAxes = [];
+            for (const je of jointEls) {
+                const axis = _parseVec(je.getAttribute('axis') || '1 0 0', 3);
+                jointAxes.push(axis);
+                const rng = _parseVec(je.getAttribute('range') || '-3.14159 3.14159', 2);
+                const jname = je.getAttribute('name');
+                const act = actuatorMap[jname] || { gear: 100, maxForce: 100 };
+                axesData.push({
+                    name: jname, mjcf_axis: axis,
+                    stiffness: parseFloat(je.getAttribute('stiffness') || '0'),
+                    damping: parseFloat(je.getAttribute('damping') || '0'),
+                    maxForce: act.maxForce,
+                    range: rng,
+                    armature: parseFloat(je.getAttribute('armature') || '0'),
+                });
+            }
+            const { q, axisMap } = _computeJointFrame(jointAxes);
+            const localRot = [q[3], q[0], q[1], q[2]];
+            joints.push({
+                name: jointEls.length > 1 ? jointEls[0].getAttribute('name').replace(/_[^_]+$/, '') : jointEls[0].getAttribute('name'),
+                parent_body: parentName, child_body: name,
+                axes: axesData,
+                axisMap: axisMap.slice(0, jointEls.length),
+                localPos0: localPos, localRot,
+                jointType: jointEls.length > 1 ? 'spherical' : 'revolute',
+            });
+        }
+        for (const child of el.querySelectorAll(':scope > body'))
+            processBody(child, name, worldPos);
+    }
+    const worldbody = root.querySelector('worldbody');
+    const pelvis = worldbody.querySelector(':scope > body');
+    processBody(pelvis, null, [0,0,0]);
+
+    const dofInfo = [];
+    for (const actName of actuatorOrder) {
+        for (const jdata of joints) {
+            for (let ai = 0; ai < jdata.axes.length; ai++) {
+                if (jdata.axes[ai].name === actName) {
+                    dofInfo.push({
+                        joint_name: jdata.name, axis_name: actName,
+                        physx_axis: jdata.axisMap[ai], child_body: jdata.child_body,
+                        range: jdata.axes[ai].range,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    const bodyNames = bodies.map(b => b.name);
+    const fk_parent_indices = bodies.map(b => b.parent === null ? -1 : bodyNames.indexOf(b.parent));
+    const fk_local_translations = bodies.map(b => b.localPos);
+    const fk_local_rotations = bodies.map(() => [0, 0, 0, 1]);
+    const kinematicJoints = [];
+    let dofIdx = 0;
+    for (let bi = 1; bi < bodies.length; bi++) {
+        const bname = bodies[bi].name;
+        const jdata = joints.find(j => j.child_body === bname);
+        const fjdata = fixedJoints.find(j => j.child_body === bname);
+        if (jdata) {
+            const nDofs = jdata.axes.length;
+            kinematicJoints.push({
+                name: jdata.name, child_body: bname,
+                type: nDofs > 1 ? 'SPHERICAL' : 'HINGE',
+                dof_idx: dofIdx, dof_dim: nDofs,
+                axis: nDofs === 1 ? jdata.axes[0].mjcf_axis : undefined,
+            });
+            dofIdx += nDofs;
+        } else if (fjdata) {
+            kinematicJoints.push({ name: fjdata.name, child_body: bname, type: 'FIXED', dof_idx: dofIdx, dof_dim: 0 });
+        } else {
+            kinematicJoints.push({ name: bname, child_body: bname, type: 'FIXED', dof_idx: dofIdx, dof_dim: 0 });
+        }
+    }
+    return {
+        bodies, joints, fixedJoints, actuatorOrder, dofInfo,
+        fk_parent_indices, fk_local_translations, fk_local_rotations,
+        kinematicJoints, act_dim: actuatorOrder.length,
+    };
+}
+</script>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+    "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.19.2/dist/lil-gui.esm.min.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import GUI from 'lil-gui';
+
+// ---------------------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+// Disturbances: a push adds a velocity in a random horizontal direction to the root, as in training (push_vel_max)
+const pushParams = { strength: 1.0, knockDown: 4.0 };
+function pushHumanoid(speed) {
+    const a = Math.random() * 2 * Math.PI;
+    const v = articulation.getRootLinearVelocity();
+    articulation.setRootLinearVelocity(new PhysX.PxVec3(v.get_x() + speed * Math.cos(a), v.get_y() + speed * Math.sin(a), v.get_z()), true);
+}
+
+// Mode selection — one of: location | steering | dodgeball | spinkick
+// ---------------------------------------------------------------------------
+const MODES = {
+    location:  { label: 'Location',  onnx: './smp_location_actor.onnx' },
+    steering:  { label: 'Steering',  onnx: './smp_steering_actor.onnx' },
+    dodgeball: { label: 'Dodgeball', onnx: './smp_dodgeball_actor.onnx' },
+    spinkick:  { label: 'Spinkick',  onnx: './smp_spinkick_actor.onnx', resetOnFall: true },  // single-clip; not exported by default
+    // the same, trained in Isaac Gym with randomized dynamics (see docs/README_GPC.md)
+    spinkick_robust: { label: 'Spinkick (randomized physics)', onnx: './smp_spinkick_robust_actor.onnx', cpu: true, resetOnFall: true, selfCollision: true, noTorqueLimits: true },
+    // GPC steering adapter (tools/export_onnx_gpc.py): the prior selects the codes, the decoder maps them to actions
+    gpc:       { label: 'GPC Steering', onnx: './gpc_steering_decoder.onnx', prior: './gpc_steering_prior.onnx', selfCollision: true, noTorqueLimits: true },
+    // an MLP distilled from the GPC adapter: same observations, one small network
+    gpc_mlp:   { label: 'GPC Steering (distilled MLP)', onnx: './gpc_steering_mlp.onnx', cpu: true, selfCollision: true, noTorqueLimits: true },
+    // distilled from an adapter that is trained with pushes and fallen starts: it gets up, so it is not reset when it falls
+    gpc_robust: { label: 'GPC Steering (robust MLP)', onnx: './gpc_robust_mlp.onnx', cpu: true, getup: true, selfCollision: true, noTorqueLimits: true },
+    // the same, trained with sprawled fallen starts and with shoves that knock the character over
+    gpc_robust2: { label: 'GPC Steering (robust MLP, knock-downs)', onnx: './gpc_robust2_mlp.onnx', cpu: true, getup: true, selfCollision: true, noTorqueLimits: true },
+    gpc_robust3: { label: 'GPC Steering (robust MLP, randomized physics)', onnx: './gpc_robust3_mlp.onnx', cpu: true, getup: true, selfCollision: true, noTorqueLimits: true },
+};
+let currentMode = MODES[params.get('mode')] ? params.get('mode') : 'location';
+// The GPC policies are trained in Isaac Gym with collisions between the links of the character, and getting up from
+// the back relies on them. ?selfcol=0 or 1 overrides the setting of the mode.
+// Isaac Gym does not limit the torques of the PD drives, and the policies fall after they get up from the back when
+// the drives are limited to the motor torques of the character. ?torquelim=0 or 1 overrides the setting of the mode.
+const torqueLimits = params.has('torquelim') ? params.get('torquelim') === '1' : !MODES[currentMode].noTorqueLimits;
+const selfCollision = params.has('selfcol') ? params.get('selfcol') === '1' : !!MODES[currentMode].selfCollision;
+
+// ---------------------------------------------------------------------------
+// Globals
+// ---------------------------------------------------------------------------
+let PhysX, physics, pxScene, foundation, material;
+let articulation, links = [];
+let humanoidData = {};
+let modelMeta = {};   // task_kind, task_obs_dim, task_cfg, init_pose, etc.
+let onnxSession, priorSession = null;
+let gpc = null;           // state of the GPC policy: observation history, contact phase, held codes
+let renderer, camera, scene3d, controls, worldGroup;
+let running = false;
+let frameCount = 0, lastFpsTime = 0;
+let taskMarker = null;   // three.js mesh (location target / steering arrow / projectile)
+let projectilePxActor = null, projectileMesh = null;
+let task = null;          // task-specific state (target pos, dir, projectile state, etc.)
+
+let E_TWIST, E_SWING1, E_SWING2;
+let E_LIMITED, E_LOCKED;
+let E_SPHERICAL, E_REVOLUTE, E_FIX;
+let E_FORCE, E_CACHE_ALL;
+let SHAPE_FLAGS_VAL;
+let groundActor;
+let groundRemoved = false;
+
+let numSubsteps = 4;
+const DT = 1 / 120;
+const CONTROL_DT = 1 / 30;
+
+let drivesEnabled = true;
+let policyEnabled = true;
+let gravityEnabled = true;
+let timeScale = 1.0;
+let origDrives = [];
+let currentAction = null;
+let resetGraceFrames = 60;
+const RESET_GRACE = 90;
+const episodeLog = [];
+let episodeStart = 0;
+let simTime = 0;       // accumulated time in policy steps (for task scheduling)
+
+function setStatus(msg) { document.getElementById('loadStatus').textContent = msg; }
+
+// ---------------------------------------------------------------------------
+// Quaternion helpers (xyzw convention; matches torch_util.quat_*)
+// ---------------------------------------------------------------------------
+function quatRotateVec(q, v) {
+    const [qx, qy, qz, qw] = q;
+    const [vx, vy, vz] = v;
+    const tx = 2*(qy*vz - qz*vy), ty = 2*(qz*vx - qx*vz), tz = 2*(qx*vy - qy*vx);
+    return [vx + qw*tx + (qy*tz - qz*ty), vy + qw*ty + (qz*tx - qx*tz), vz + qw*tz + (qx*ty - qy*tx)];
+}
+function quatMul(a, b) {
+    const [ax,ay,az,aw] = a, [bx,by,bz,bw] = b;
+    return [aw*bx + ax*bw + ay*bz - az*by,
+            aw*by - ax*bz + ay*bw + az*bx,
+            aw*bz + ax*by - ay*bx + az*bw,
+            aw*bw - ax*bx - ay*by - az*bz];
+}
+function quatNorm(q) {
+    const [x,y,z,w] = q;
+    const len = Math.sqrt(x*x + y*y + z*z + w*w) || 1;
+    return [x/len, y/len, z/len, w/len];
+}
+function axisAngleToQuat(axis, angle) {
+    const ha = angle * 0.5, s = Math.sin(ha), c = Math.cos(ha);
+    const len = Math.sqrt(axis[0]*axis[0] + axis[1]*axis[1] + axis[2]*axis[2]) || 1;
+    return quatNorm([axis[0]/len*s, axis[1]/len*s, axis[2]/len*s, c]);
+}
+function expMapToQuat(ex, ey, ez) {
+    const angle = Math.sqrt(ex*ex + ey*ey + ez*ez);
+    if (angle < 1e-5) return [0, 0, 0, 1];
+    return axisAngleToQuat([ex/angle, ey/angle, ez/angle], angle);
+}
+function calcHeading(q) {
+    const rotDir = quatRotateVec(q, [1, 0, 0]);
+    return Math.atan2(rotDir[1], rotDir[0]);
+}
+function calcHeadingQuatInv(q) { return axisAngleToQuat([0, 0, 1], -calcHeading(q)); }
+function calcHeadingQuat(q) { return axisAngleToQuat([0, 0, 1], calcHeading(q)); }
+function quatToTanNorm(q) {
+    const tan = quatRotateVec(q, [1, 0, 0]);
+    const norm = quatRotateVec(q, [0, 0, 1]);
+    return [tan[0], tan[1], tan[2], norm[0], norm[1], norm[2]];
+}
+
+function quatFromTwoVec(from, to) {
+    const [fx,fy,fz] = from, [tx,ty,tz] = to;
+    const dot = fx*tx + fy*ty + fz*tz;
+    if (dot > 0.999999) return [0,0,0,1];
+    if (dot < -0.999999) {
+        let ax = [0, -fz, fy];
+        if (Math.abs(fx) > 0.9) ax = [fz, 0, -fx];
+        const len = Math.sqrt(ax[0]*ax[0]+ax[1]*ax[1]+ax[2]*ax[2]);
+        return [ax[0]/len, ax[1]/len, ax[2]/len, 0];
+    }
+    const cx = fy*tz - fz*ty, cy = fz*tx - fx*tz, cz = fx*ty - fy*tx;
+    const w = 1 + dot;
+    const len = Math.sqrt(cx*cx + cy*cy + cz*cz + w*w);
+    return [cx/len, cy/len, cz/len, w/len];
+}
+
+// ---------------------------------------------------------------------------
+// ONNX loading + metadata extraction (same protobuf scan as index.html)
+// ---------------------------------------------------------------------------
+async function loadOnnxModel() {
+    const url = MODES[currentMode].onnx;
+    setStatus('Loading ' + url);
+    ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/';
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`Failed to fetch ${url}: ${resp.status}`);
+    const buf = await resp.arrayBuffer();
+    // Prefer WebGPU when available (much faster on iOS Safari 17.4+ and modern desktop GPUs);
+    // ORT falls back to WASM automatically if WebGPU init fails.
+    let providers = ['wasm'];
+    // the GPC models are evaluated on the CPU: for one character, the transfers to and from the GPU cost more than they save
+    if (!MODES[currentMode].prior && !MODES[currentMode].cpu && typeof navigator !== 'undefined' && navigator.gpu) {
+        providers = ['webgpu', 'wasm'];
+    }
+    try {
+        onnxSession = await ort.InferenceSession.create(buf, { executionProviders: providers });
+        console.log('ONNX loaded:', url, '(' + (buf.byteLength / 1024 / 1024).toFixed(1) + ' MB), providers:', providers);
+    } catch (e) {
+        console.warn('Provider init failed, falling back to wasm:', e);
+        onnxSession = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'] });
+    }
+    const meta = extractOnnxMetadata(buf);
+    if (!meta) throw new Error('No mimickit_config in ONNX — re-run tools/export_onnx_smp.py');
+    modelMeta = meta;
+    if (MODES[currentMode].prior) {
+        const priorUrl = MODES[currentMode].prior;
+        setStatus('Loading ' + priorUrl);
+        const priorResp = await fetch(priorUrl);
+        if (!priorResp.ok) throw new Error(`Failed to fetch ${priorUrl}: ${priorResp.status}`);
+        const priorBuf = await priorResp.arrayBuffer();
+        priorSession = await ort.InferenceSession.create(priorBuf, { executionProviders: ['wasm'] });
+        console.log('ONNX loaded:', priorUrl, '(' + (priorBuf.byteLength / 1024 / 1024).toFixed(1) + ' MB)');
+    }
+    if (meta.mjcf_xml) {
+        const mjcfData = parseMJCF(meta.mjcf_xml);
+        Object.assign(humanoidData, mjcfData);
+        console.log('Parsed MJCF:', humanoidData.bodies.length, 'bodies,', humanoidData.act_dim, 'DOFs');
+    }
+    humanoidData.obs_dim = meta.obs_dim;
+    humanoidData.act_dim = meta.act_dim;
+    humanoidData.base_obs_dim = meta.base_obs_dim;
+    humanoidData.task_obs_dim = meta.task_obs_dim;
+    humanoidData.task_kind = meta.task_kind;
+    humanoidData.task_cfg = meta.task_cfg || {};
+    humanoidData.key_bodies = meta.key_bodies;
+    humanoidData.init_pose = meta.init_pose;
+    humanoidData.init_states = meta.init_states || null;
+    humanoidData.global_obs = meta.global_obs;
+    humanoidData.model_kind = meta.model_kind || 'smp';
+    humanoidData.latent_dim = meta.latent_dim || 0;
+    humanoidData.num_tokens = meta.num_tokens || 0;
+    humanoidData.code_hold = meta.code_hold || 1;
+    humanoidData.char_obs_history = meta.char_obs_history || 0;
+    humanoidData.contact_height = meta.contact_height;
+    humanoidData.contact_phase_max_time = meta.contact_phase_max_time || 1.0;
+    // PhysX WASM swing axis swap (see memory: SWING1↔SWING2 differs from Isaac Lab)
+    for (const kj of humanoidData.kinematicJoints) {
+        if (kj.type !== 'SPHERICAL') continue;
+        for (let d = 0; d < 3; d++) humanoidData.dofInfo[kj.dof_idx + d].physx_axis = d;
+    }
+    for (const jdata of humanoidData.joints) {
+        if (jdata.jointType === 'spherical' && jdata.axisMap) jdata.axisMap = [0, 1, 2];
+    }
+    // Resolve key body names → indices
+    const bodyNames = humanoidData.bodies.map(b => b.name);
+    humanoidData.key_body_ids = (meta.key_bodies || []).map(name => bodyNames.indexOf(name)).filter(i => i >= 0);
+    humanoidData.foot_body_ids = (meta.foot_bodies || []).map(name => bodyNames.indexOf(name)).filter(i => i >= 0);
+    // Decompose init_pose: [root_pos(3), root_aa(3), dof(N)]
+    if (meta.init_pose && meta.init_pose.length >= 6) {
+        const ip = meta.init_pose;
+        humanoidData.init_root_pos = [ip[0], ip[1], ip[2]];
+        const aa = expMapToQuat(ip[3], ip[4], ip[5]);
+        humanoidData.init_root_rot_quat = aa;
+        humanoidData.init_dof_pos = ip.slice(6);
+    }
+    // Action bounds — exactly matches char_env._build_action_bounds_pos
+    // SMP envs leave zero_center_action unset → default False.
+    humanoidData.action_low = new Float32Array(humanoidData.act_dim);
+    humanoidData.action_high = new Float32Array(humanoidData.act_dim);
+    const zeroCenter = false;
+    for (const kj of humanoidData.kinematicJoints) {
+        if (kj.type === 'FIXED') continue;
+        const jdata = humanoidData.joints.find(j => j.child_body === kj.child_body);
+        if (!jdata) continue;
+        if (kj.type === 'SPHERICAL') {
+            // Single scalar bound from max |range| across all 3 axes — applies to all 3 DOFs.
+            let lowAbsMax = 0, highAbsMax = 0;
+            for (const ax of jdata.axes) {
+                lowAbsMax = Math.max(lowAbsMax, Math.abs(ax.range[0]));
+                highAbsMax = Math.max(highAbsMax, Math.abs(ax.range[1]));
+            }
+            const scale = 1.2 * Math.max(lowAbsMax, highAbsMax);
+            for (let d = 0; d < 3; d++) {
+                humanoidData.action_low[kj.dof_idx + d] = -scale;
+                humanoidData.action_high[kj.dof_idx + d] = scale;
+            }
+        } else { // HINGE
+            const ax = jdata.axes[0];
+            const lo = ax.range[0], hi = ax.range[1];
+            const mid = zeroCenter ? 0 : 0.5 * (hi + lo);
+            const scale = 1.4 * Math.max(Math.abs(hi - mid), Math.abs(lo - mid));
+            humanoidData.action_low[kj.dof_idx] = mid - scale;
+            humanoidData.action_high[kj.dof_idx] = mid + scale;
+        }
+    }
+    // Pelvis Z (where pelvis starts in the MJCF — used to lift the articulation off the ground)
+    humanoidData.pelvis_z = humanoidData.bodies[0].pos[2];
+    humanoidData.tpose_pelvis_z = humanoidData.init_root_pos ? humanoidData.init_root_pos[2] : 0.9;
+}
+
+function extractOnnxMetadata(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const sentinel = 'mimickit_config';
+    const sentinelBytes = new TextEncoder().encode(sentinel);
+    for (let i = 0; i < bytes.length - sentinelBytes.length - 10; i++) {
+        let match = true;
+        for (let j = 0; j < sentinelBytes.length; j++) {
+            if (bytes[i + j] !== sentinelBytes[j]) { match = false; break; }
+        }
+        if (!match) continue;
+        const searchStart = i + sentinelBytes.length;
+        for (let k = searchStart; k < Math.min(searchStart + 20, bytes.length); k++) {
+            if (bytes[k] === 0x12) {
+                let len = 0, shift = 0, pos = k + 1;
+                while (pos < bytes.length) {
+                    const b = bytes[pos++];
+                    len |= (b & 0x7f) << shift;
+                    shift += 7;
+                    if ((b & 0x80) === 0) break;
+                }
+                if (len > 0 && pos + len <= bytes.length) {
+                    try { return JSON.parse(new TextDecoder().decode(bytes.slice(pos, pos + len))); }
+                    catch(e) { console.error('Metadata parse failed:', e); }
+                }
+                break;
+            }
+        }
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// PhysX init (identical scene tuning as index.html — matches Isaac Lab)
+// ---------------------------------------------------------------------------
+async function initPhysX() {
+    setStatus('Loading PhysX WASM...');
+    const module = await import('https://cdn.jsdelivr.net/npm/physx-js-webidl@2.7.2/physx-js-webidl.mjs');
+    PhysX = await module.default({
+        locateFile: () => 'https://cdn.jsdelivr.net/npm/physx-js-webidl@2.7.2/physx-js-webidl.wasm'
+    });
+    E_TWIST = PhysX.PxArticulationAxisEnum.eTWIST;
+    E_SWING1 = PhysX.PxArticulationAxisEnum.eSWING1;
+    E_SWING2 = PhysX.PxArticulationAxisEnum.eSWING2;
+    E_LIMITED = PhysX.PxArticulationMotionEnum.eLIMITED;
+    E_LOCKED = PhysX.PxArticulationMotionEnum.eLOCKED;
+    E_SPHERICAL = PhysX.PxArticulationJointTypeEnum.eSPHERICAL;
+    E_REVOLUTE = PhysX.PxArticulationJointTypeEnum.eREVOLUTE;
+    E_FIX = PhysX.PxArticulationJointTypeEnum.eFIX;
+    E_FORCE = PhysX.PxArticulationDriveTypeEnum.eFORCE;
+    E_CACHE_ALL = PhysX.PxArticulationCacheFlagEnum.eALL;
+    SHAPE_FLAGS_VAL = PhysX.PxShapeFlagEnum.eSCENE_QUERY_SHAPE | PhysX.PxShapeFlagEnum.eSIMULATION_SHAPE;
+
+    const tlf = PhysX.PxTopLevelFunctions.prototype;
+    foundation = tlf.CreateFoundation(PhysX.PHYSICS_VERSION, new PhysX.PxDefaultAllocator(), new PhysX.PxDefaultErrorCallback());
+    const tolerances = new PhysX.PxTolerancesScale();
+    physics = tlf.CreatePhysics(PhysX.PHYSICS_VERSION, foundation, tolerances);
+    const sceneDesc = new PhysX.PxSceneDesc(tolerances);
+    sceneDesc.set_gravity(new PhysX.PxVec3(0, 0, -9.81));
+    sceneDesc.set_cpuDispatcher(tlf.DefaultCpuDispatcherCreate(0));
+    sceneDesc.set_filterShader(tlf.DefaultFilterShader());
+    sceneDesc.set_bounceThresholdVelocity(0.2);
+    // Isaac Lab's SimulationCfg.physx defaults solver_type=1 (TGS); MimicKit doesn't override it.
+    if (PhysX.PxSolverTypeEnum && PhysX.PxSolverTypeEnum.eTGS !== undefined)
+        sceneDesc.set_solverType(PhysX.PxSolverTypeEnum.eTGS);
+    if (typeof sceneDesc.set_frictionType === 'function')
+        sceneDesc.set_frictionType(PhysX.PxFrictionTypeEnum.ePATCH);
+    if (typeof sceneDesc.set_frictionCorrelationDistance === 'function')
+        sceneDesc.set_frictionCorrelationDistance(0.025);
+    if (typeof sceneDesc.set_frictionOffsetThreshold === 'function')
+        sceneDesc.set_frictionOffsetThreshold(0.04);
+    if (typeof sceneDesc.set_maxBiasCoefficient === 'function')
+        sceneDesc.set_maxBiasCoefficient(100);
+    pxScene = physics.createScene(sceneDesc);
+    material = physics.createMaterial(1.0, 1.0, 0.0);
+
+    const groundShapeFlags = new PhysX.PxShapeFlags(SHAPE_FLAGS_VAL);
+    const groundGeom = new PhysX.PxBoxGeometry(50, 50, 0.5);
+    const groundShape = physics.createShape(groundGeom, material, true, groundShapeFlags);
+    groundShape.setSimulationFilterData(new PhysX.PxFilterData(1, 7, 0, 0));  // collide with all
+    const groundPose = new PhysX.PxTransform(new PhysX.PxVec3(0, 0, -0.5), new PhysX.PxQuat(0, 0, 0, 1));
+    groundActor = physics.createRigidStatic(groundPose);
+    groundActor.attachShape(groundShape);
+    pxScene.addActor(groundActor);
+    groundRemoved = false;
+}
+
+const cylinderMeshCache = {};
+
+function buildArticulation() {
+    setStatus('Building articulation...');
+    const shapeFlags = new PhysX.PxShapeFlags(SHAPE_FLAGS_VAL);
+    const rbext = PhysX.PxRigidBodyExt.prototype;
+    articulation = physics.createArticulationReducedCoordinate();
+    articulation.setSolverIterationCounts(4, 0);
+    if (typeof articulation.setSleepThreshold === 'function') articulation.setSleepThreshold(5e-5);
+    if (typeof articulation.setStabilizationThreshold === 'function') articulation.setStabilizationThreshold(1e-5);
+    articulation.setArticulationFlag(PhysX.PxArticulationFlagEnum.eDISABLE_SELF_COLLISION, !selfCollision);
+
+    const bodyLinkMap = {};
+    links = [];
+    for (const body of humanoidData.bodies) {
+        const wp = body.pos;
+        const zOff = humanoidData.tpose_pelvis_z || humanoidData.pelvis_z;
+        const pose = new PhysX.PxTransform(
+            new PhysX.PxVec3(wp[0], wp[1], wp[2] + zOff),
+            new PhysX.PxQuat(0, 0, 0, 1)
+        );
+        const parentLink = body.parent ? bodyLinkMap[body.parent] : null;
+        const link = articulation.createLink(parentLink, pose);
+        for (const geom of body.geoms) {
+            let shape = null;
+            if (geom.type === 'sphere') {
+                shape = physics.createShape(new PhysX.PxSphereGeometry(geom.radius), material, true, shapeFlags);
+                const lp = geom.pos;
+                shape.setLocalPose(new PhysX.PxTransform(new PhysX.PxVec3(lp[0], lp[1], lp[2]), new PhysX.PxQuat(0, 0, 0, 1)));
+            } else if (geom.type === 'capsule' && geom.fromto) {
+                const ft = geom.fromto;
+                const p0 = [ft[0], ft[1], ft[2]], p1 = [ft[3], ft[4], ft[5]];
+                const dx = p1[0]-p0[0], dy = p1[1]-p0[1], dz = p1[2]-p0[2];
+                const len = Math.sqrt(dx*dx+dy*dy+dz*dz);
+                const halfH = Math.max(len / 2, 0.001);
+                shape = physics.createShape(new PhysX.PxCapsuleGeometry(geom.radius, halfH), material, true, shapeFlags);
+                const mid = [(p0[0]+p1[0])/2, (p0[1]+p1[1])/2, (p0[2]+p1[2])/2];
+                const dir = len > 0.001 ? [dx/len, dy/len, dz/len] : [1,0,0];
+                const q = quatFromTwoVec([1,0,0], dir);
+                shape.setLocalPose(new PhysX.PxTransform(new PhysX.PxVec3(mid[0], mid[1], mid[2]), new PhysX.PxQuat(q[0], q[1], q[2], q[3])));
+            } else if (geom.type === 'box') {
+                const he = geom.halfExtents;
+                shape = physics.createShape(new PhysX.PxBoxGeometry(he[0], he[1], he[2]), material, true, shapeFlags);
+                const lp = geom.pos;
+                shape.setLocalPose(new PhysX.PxTransform(new PhysX.PxVec3(lp[0], lp[1], lp[2]), new PhysX.PxQuat(0, 0, 0, 1)));
+            }
+            if (shape) {
+                // articulation: collide with ground(1) + projectiles(4), and with its own links(2) when self collisions are enabled
+                shape.setSimulationFilterData(new PhysX.PxFilterData(2, selfCollision ? 7 : 5, 0, 0));
+                link.attachShape(shape);
+            }
+        }
+        if (body.mass && body.inertia && body.com) {
+            link.setMass(body.mass);
+            link.setMassSpaceInertiaTensor(new PhysX.PxVec3(body.inertia[0], body.inertia[1], body.inertia[2]));
+            link.setCMassLocalPose(new PhysX.PxTransform(new PhysX.PxVec3(body.com[0], body.com[1], body.com[2]), new PhysX.PxQuat(0, 0, 0, 1)));
+        } else if (body.mass) rbext.setMassAndUpdateInertia(link, body.mass);
+        else rbext.updateMassAndInertia(link, 1000);
+        link.setAngularDamping(0.01);
+        link.setLinearDamping(0.0);
+        link.setMaxDepenetrationVelocity(10.0);
+        link.setMaxLinearVelocity(1000.0);
+        link.setMaxAngularVelocity(1000.0);
+        if (typeof link.setSleepThreshold === 'function') link.setSleepThreshold(5e-5);
+        if (typeof link.setStabilizationThreshold === 'function') link.setStabilizationThreshold(1e-5);
+        if (typeof link.setCfmScale === 'function') link.setCfmScale(0.025);
+        if (typeof link.setRigidBodyFlag === 'function') {
+            try { link.setRigidBodyFlag(PhysX.PxRigidBodyFlagEnum.eENABLE_GYROSCOPIC_FORCES, true); } catch(e) {}
+        }
+        bodyLinkMap[body.name] = link;
+        links.push({ name: body.name, link, meshGroup: null });
+    }
+    const axisEnums = [E_TWIST, E_SWING1, E_SWING2];
+    origDrives.length = 0;
+    for (const jdata of humanoidData.joints) {
+        if (!torqueLimits) for (const ax of jdata.axes) ax.maxForce = 1e9;
+        const childLink = bodyLinkMap[jdata.child_body];
+        const joint = childLink.getInboundJoint();
+        if (jdata.jointType === 'spherical') joint.setJointType(E_SPHERICAL);
+        else joint.setJointType(E_REVOLUTE);
+        joint.setFrictionCoefficient(0);
+        if (typeof joint.setMaxJointVelocity === 'function') joint.setMaxJointVelocity(1000000);
+        const lp = jdata.localPos0, lr = jdata.localRot;
+        joint.setParentPose(new PhysX.PxTransform(new PhysX.PxVec3(lp[0], lp[1], lp[2]), new PhysX.PxQuat(lr[1], lr[2], lr[3], lr[0])));
+        joint.setChildPose(new PhysX.PxTransform(new PhysX.PxVec3(0, 0, 0), new PhysX.PxQuat(lr[1], lr[2], lr[3], lr[0])));
+        if (jdata.jointType === 'spherical') {
+            for (let i = 0; i < jdata.axes.length; i++) {
+                const physAxis = jdata.axisMap[i];
+                const axE = axisEnums[physAxis];
+                joint.setMotion(axE, E_LIMITED);
+                const ax = jdata.axes[i];
+                joint.setLimitParams(axE, new PhysX.PxArticulationLimit(ax.range[0], ax.range[1]));
+                joint.setDriveParams(axE, new PhysX.PxArticulationDrive(ax.stiffness, ax.damping, ax.maxForce, E_FORCE));
+                if (ax.armature !== undefined) joint.setArmature(axE, ax.armature);
+                origDrives.push({joint, axisEnum: axE, stiffness: ax.stiffness, damping: ax.damping, maxForce: ax.maxForce});
+            }
+            for (let i = jdata.axes.length; i < 3; i++) joint.setMotion(axisEnums[i], E_LOCKED);
+        } else {
+            const ax = jdata.axes[0];
+            joint.setMotion(E_TWIST, E_LIMITED);
+            joint.setLimitParams(E_TWIST, new PhysX.PxArticulationLimit(ax.range[0], ax.range[1]));
+            joint.setDriveParams(E_TWIST, new PhysX.PxArticulationDrive(ax.stiffness, ax.damping, ax.maxForce, E_FORCE));
+            if (ax.armature !== undefined) joint.setArmature(E_TWIST, ax.armature);
+            origDrives.push({joint, axisEnum: E_TWIST, stiffness: ax.stiffness, damping: ax.damping, maxForce: ax.maxForce});
+            joint.setMotion(E_SWING1, E_LOCKED);
+            joint.setMotion(E_SWING2, E_LOCKED);
+        }
+    }
+    for (const fj of humanoidData.fixedJoints) {
+        const childLink = bodyLinkMap[fj.child_body];
+        const joint = childLink.getInboundJoint();
+        joint.setJointType(E_FIX);
+        const lp = fj.localPos0;
+        joint.setParentPose(new PhysX.PxTransform(new PhysX.PxVec3(lp[0], lp[1], lp[2]), new PhysX.PxQuat(0, 0, 0, 1)));
+        joint.setChildPose(new PhysX.PxTransform(new PhysX.PxVec3(0, 0, 0), new PhysX.PxQuat(0, 0, 0, 1)));
+    }
+    removeGround();
+    pxScene.addArticulation(articulation);
+    applyInitPose();
+    scheduleGroundRestore();
+}
+
+function applyInitPose() {
+    // models that are not trained to start from a standing pose provide states along a reference motion instead
+    let initVel = null;
+    if (humanoidData.init_states && humanoidData.init_states.length > 0) {
+        const stId = Math.floor(Math.random() * humanoidData.init_states.length);
+        const st = humanoidData.init_states[stId];
+        humanoidData.init_state_id = stId;
+        humanoidData.init_root_pos = st.pose.slice(0, 3);
+        humanoidData.init_root_rot_quat = expMapToQuat(st.pose[3], st.pose[4], st.pose[5]);
+        humanoidData.init_dof_pos = st.pose.slice(6);
+        initVel = st.vel;
+    }
+    humanoidData.init_vel = initVel;
+    humanoidData.init_cmd = (initVel && humanoidData.init_states[humanoidData.init_state_id].cmd) || null;
+    if (!humanoidData.init_root_pos || !humanoidData.init_dof_pos) return;
+    const rp = humanoidData.init_root_pos, rq = humanoidData.init_root_rot_quat;
+    articulation.setRootGlobalPose(new PhysX.PxTransform(
+        new PhysX.PxVec3(rp[0], rp[1], rp[2]),
+        new PhysX.PxQuat(rq[0], rq[1], rq[2], rq[3])), true);
+    const axisEnums = [E_TWIST, E_SWING1, E_SWING2];
+    const bodyLinkMap = {};
+    for (const l of links) bodyLinkMap[l.name] = l.link;
+    for (let i = 0; i < humanoidData.dofInfo.length; i++) {
+        const dof = humanoidData.dofInfo[i];
+        const cl = bodyLinkMap[dof.child_body];
+        if (!cl) continue;
+        try {
+            cl.getInboundJoint().setJointPosition(axisEnums[dof.physx_axis], humanoidData.init_dof_pos[i]);
+            cl.getInboundJoint().setJointVelocity(axisEnums[dof.physx_axis], initVel ? initVel[6 + i] : 0);
+        } catch(e) {}
+    }
+    if (initVel) {
+        articulation.setRootLinearVelocity(new PhysX.PxVec3(initVel[0], initVel[1], initVel[2]), true);
+        articulation.setRootAngularVelocity(new PhysX.PxVec3(initVel[3], initVel[4], initVel[5]), true);
+    }
+    removeGround();
+    const initFlags = new PhysX.PxArticulationCacheFlags(PhysX.PxArticulationCacheFlagEnum.eALL);
+    const initCache = articulation.createCache();
+    articulation.copyInternalStateToCache(initCache, initFlags);
+    articulation.applyCache(initCache, initFlags, true);
+    restoreGround();
+    if (initVel) {
+        // applying the cache can discard the velocities that were set above
+        for (let i = 0; i < humanoidData.dofInfo.length; i++) {
+            const dof = humanoidData.dofInfo[i];
+            const cl = bodyLinkMap[dof.child_body];
+            if (!cl) continue;
+            try { cl.getInboundJoint().setJointVelocity(axisEnums[dof.physx_axis], initVel[6 + i]); } catch(e) {}
+        }
+        articulation.setRootLinearVelocity(new PhysX.PxVec3(initVel[0], initVel[1], initVel[2]), true);
+        articulation.setRootAngularVelocity(new PhysX.PxVec3(initVel[3], initVel[4], initVel[5]), true);
+    }
+    for (let i = 0; i < humanoidData.dofInfo.length; i++) {
+        const dof = humanoidData.dofInfo[i];
+        const childLink = bodyLinkMap[dof.child_body];
+        if (!childLink) continue;
+        try { childLink.getInboundJoint().setDriveTarget(axisEnums[dof.physx_axis], humanoidData.init_dof_pos[i]); } catch(e) {}
+    }
+}
+
+function removeGround() { if (groundActor && !groundRemoved) { pxScene.removeActor(groundActor); groundRemoved = true; } }
+function restoreGround() { if (groundActor && groundRemoved) { pxScene.addActor(groundActor); groundRemoved = false; } }
+let restoreGroundAfterStep = false;
+function scheduleGroundRestore() { restoreGroundAfterStep = true; }
+
+function applyDriveParams() {
+    for (const d of origDrives) {
+        const drive = new PhysX.PxArticulationDrive(
+            drivesEnabled ? d.stiffness : 0, drivesEnabled ? d.damping : 0,
+            drivesEnabled ? d.maxForce : 0, E_FORCE);
+        d.joint.setDriveParams(d.axisEnum, drive);
+    }
+}
+
+function setGravity(enabled) {
+    gravityEnabled = enabled;
+    pxScene.setGravity(new PhysX.PxVec3(0, 0, enabled ? -9.81 : 0));
+}
+
+// ---------------------------------------------------------------------------
+// Three.js
+// ---------------------------------------------------------------------------
+const BODY_COLORS = {
+    pelvis: 0x5577aa, torso: 0x5577aa, head: 0xcc8866,
+    right_upper_arm: 0x77aa55, right_lower_arm: 0x77aa55, right_hand: 0xcc8866,
+    left_upper_arm: 0xaa7755, left_lower_arm: 0xaa7755, left_hand: 0xcc8866,
+    right_thigh: 0x5577aa, right_shin: 0x5577aa, right_foot: 0x555577,
+    left_thigh: 0x5577aa, left_shin: 0x5577aa, left_foot: 0x555577,
+};
+
+function makeBodyMesh(body) {
+    const group = new THREE.Group();
+    const color = BODY_COLORS[body.name] || 0x888888;
+    for (const geom of body.geoms) {
+        const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.6, metalness: 0.2 });
+        let mesh = null;
+        if (geom.type === 'sphere') {
+            mesh = new THREE.Mesh(new THREE.SphereGeometry(geom.radius, 16, 12), mat);
+            const lp = geom.pos;
+            mesh.position.set(lp[0], lp[1], lp[2]);
+        } else if (geom.type === 'capsule' && geom.fromto) {
+            const ft = geom.fromto;
+            const p0 = new THREE.Vector3(ft[0], ft[1], ft[2]), p1 = new THREE.Vector3(ft[3], ft[4], ft[5]);
+            const dir = new THREE.Vector3().subVectors(p1, p0);
+            const len = dir.length();
+            mesh = new THREE.Mesh(new THREE.CapsuleGeometry(geom.radius, len, 8, 12), mat);
+            mesh.position.addVectors(p0, p1).multiplyScalar(0.5);
+            if (len > 0.001) mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), dir.normalize());
+        } else if (geom.type === 'box') {
+            const he = geom.halfExtents;
+            mesh = new THREE.Mesh(new THREE.BoxGeometry(he[0]*2, he[1]*2, he[2]*2), mat);
+            const lp = geom.pos;
+            mesh.position.set(lp[0], lp[1], lp[2]);
+        }
+        if (mesh) { mesh.castShadow = true; group.add(mesh); }
+    }
+    return group;
+}
+
+function initThreeJS() {
+    setStatus('Setting up renderer...');
+    renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    document.body.appendChild(renderer.domElement);
+    scene3d = new THREE.Scene();
+    scene3d.background = new THREE.Color(0x1a1a2e);
+    scene3d.fog = new THREE.Fog(0x1a1a2e, 15, 60);
+    camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(3, 2, 4);
+    camera.lookAt(0, 1, 0);
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(0, 1, 0);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.1;
+    controls.update();
+    scene3d.add(new THREE.AmbientLight(0x404060, 0.6));
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+    dirLight.position.set(5, 10, 5);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.set(2048, 2048);
+    dirLight.shadow.camera.near = 0.5;
+    dirLight.shadow.camera.far = 30;
+    dirLight.shadow.camera.left = -10; dirLight.shadow.camera.right = 10;
+    dirLight.shadow.camera.top = 10; dirLight.shadow.camera.bottom = -10;
+    scene3d.add(dirLight);
+    scene3d.add(new THREE.HemisphereLight(0x8888cc, 0x444422, 0.4));
+
+    // Z-up world (matches PhysX/MJCF)
+    worldGroup = new THREE.Group();
+    worldGroup.rotation.x = -Math.PI / 2;
+    scene3d.add(worldGroup);
+
+    const groundGeo = new THREE.PlaneGeometry(60, 60);
+    const groundMat = new THREE.MeshStandardMaterial({ color: 0x2a2a4a, roughness: 0.9, metalness: 0.1 });
+    const groundMesh = new THREE.Mesh(groundGeo, groundMat);
+    groundMesh.receiveShadow = true;
+    const grid = new THREE.GridHelper(60, 60, 0x3a3a5e, 0x2a2a4a);
+    grid.rotation.x = Math.PI / 2;
+    grid.position.z = 0.001;
+    worldGroup.add(groundMesh);
+    worldGroup.add(grid);
+
+    for (let bi = 0; bi < humanoidData.bodies.length; bi++) {
+        const group = makeBodyMesh(humanoidData.bodies[bi]);
+        worldGroup.add(group);
+        links[bi].meshGroup = group;
+    }
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+}
+
+function updateMeshes() {
+    for (const entry of links) {
+        if (!entry.meshGroup) continue;
+        const pose = entry.link.getGlobalPose();
+        const p = pose.get_p(), q = pose.get_q();
+        entry.meshGroup.position.set(p.get_x(), p.get_y(), p.get_z());
+        entry.meshGroup.quaternion.set(q.get_x(), q.get_y(), q.get_z(), q.get_w());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Observation builder — assembles base char obs + task obs
+// ---------------------------------------------------------------------------
+function readCharState() {
+    const bodyLinkMap = {};
+    for (const l of links) bodyLinkMap[l.name] = l.link;
+    const axisEnums = [E_TWIST, E_SWING1, E_SWING2];
+    const rootPose = links[0].link.getGlobalPose();
+    const rpx = rootPose.get_p(), rqx = rootPose.get_q();
+    const rootPos = [rpx.get_x(), rpx.get_y(), rpx.get_z()];
+    const rootRot = [rqx.get_x(), rqx.get_y(), rqx.get_z(), rqx.get_w()];
+    const rv = links[0].link.getLinearVelocity();
+    const rootVel = [rv.get_x(), rv.get_y(), rv.get_z()];
+    const raw = links[0].link.getAngularVelocity();
+    const rootAngVel = [raw.get_x(), raw.get_y(), raw.get_z()];
+    return { bodyLinkMap, axisEnums, rootPos, rootRot, rootVel, rootAngVel };
+}
+
+function buildBaseObs(state) {
+    const { bodyLinkMap, axisEnums, rootPos, rootRot, rootVel, rootAngVel } = state;
+    // global_obs (the single-clip models): the observations stay in the world frame instead of the heading frame
+    const headingInv = humanoidData.global_obs ? [0, 0, 0, 1] : calcHeadingQuatInv(rootRot);
+    const baseDim = humanoidData.base_obs_dim;
+    const obs = new Float32Array(baseDim);
+    let idx = 0;
+    obs[idx++] = rootPos[2];
+    const localRootRot = quatMul(headingInv, rootRot);
+    const rt = quatToTanNorm(localRootRot);
+    for (let i = 0; i < 6; i++) obs[idx++] = rt[i];
+    const lv = quatRotateVec(headingInv, rootVel);
+    obs[idx++] = lv[0]; obs[idx++] = lv[1]; obs[idx++] = lv[2];
+    const lav = quatRotateVec(headingInv, rootAngVel);
+    obs[idx++] = lav[0]; obs[idx++] = lav[1]; obs[idx++] = lav[2];
+
+    // Joint rotations as tan_norm
+    const dofPositions = new Float32Array(humanoidData.dofInfo.length);
+    for (let i = 0; i < humanoidData.dofInfo.length; i++) {
+        const dof = humanoidData.dofInfo[i];
+        const childLink = bodyLinkMap[dof.child_body];
+        if (childLink) {
+            try { dofPositions[i] = childLink.getInboundJoint().getJointPosition(axisEnums[dof.physx_axis]); }
+            catch(e) { dofPositions[i] = 0; }
+        }
+    }
+    for (const kj of humanoidData.kinematicJoints) {
+        let quat;
+        if (kj.type === 'SPHERICAL') {
+            const ex = dofPositions[kj.dof_idx], ey = dofPositions[kj.dof_idx + 1], ez = dofPositions[kj.dof_idx + 2];
+            quat = expMapToQuat(ex, ey, ez);
+        } else if (kj.type === 'HINGE') {
+            quat = axisAngleToQuat(kj.axis, dofPositions[kj.dof_idx]);
+        } else { quat = [0, 0, 0, 1]; }
+        const tn = quatToTanNorm(quat);
+        for (let k = 0; k < 6; k++) obs[idx++] = tn[k];
+    }
+    // DOF velocities
+    for (const dof of humanoidData.dofInfo) {
+        try {
+            const cl = bodyLinkMap[dof.child_body];
+            obs[idx++] = cl ? cl.getInboundJoint().getJointVelocity(axisEnums[dof.physx_axis]) : 0;
+        } catch(e) { obs[idx++] = 0; }
+    }
+    // Key body positions in heading frame, relative to root
+    for (const bid of (humanoidData.key_body_ids || [])) {
+        const bp = links[bid].link.getGlobalPose().get_p();
+        const rel = [bp.get_x() - rootPos[0], bp.get_y() - rootPos[1], bp.get_z() - rootPos[2]];
+        const localRel = quatRotateVec(headingInv, rel);
+        obs[idx++] = localRel[0]; obs[idx++] = localRel[1]; obs[idx++] = localRel[2];
+    }
+    if (idx !== baseDim) console.error(`Base obs size mismatch: produced ${idx}, expected ${baseDim}`);
+    return obs;
+}
+
+function buildTaskObs(state) {
+    const dim = humanoidData.task_obs_dim;
+    const obs = new Float32Array(dim);
+    if (dim === 0) return obs;
+    const { rootPos, rootRot } = state;
+    const headingInv = calcHeadingQuatInv(rootRot);
+    if (humanoidData.task_kind === 'location') {
+        // [local_tar_pos.x, .y]
+        const dp = [task.tarPos[0] - rootPos[0], task.tarPos[1] - rootPos[1], task.tarPos[2] - rootPos[2]];
+        const local = quatRotateVec(headingInv, dp);
+        obs[0] = local[0]; obs[1] = local[1];
+    } else if (humanoidData.task_kind === 'steering') {
+        // [local_tar_dir.xy, tar_speed, local_face_dir.xy]
+        const td3 = [task.tarDir[0], task.tarDir[1], 0];
+        const ltd = quatRotateVec(headingInv, td3);
+        obs[0] = ltd[0]; obs[1] = ltd[1];
+        obs[2] = task.tarSpeed;
+        const fd3 = [task.faceDir[0], task.faceDir[1], 0];
+        const lfd = quatRotateVec(headingInv, fd3);
+        obs[3] = lfd[0]; obs[4] = lfd[1];
+    } else if (humanoidData.task_kind === 'dodgeball') {
+        // [local_proj_pos.xyz, local_proj_vel.xyz] for each projectile
+        const num = humanoidData.task_cfg.num_projectiles || 1;
+        for (let i = 0; i < num; i++) {
+            const proj = task.projectiles[i];
+            const rel = [proj.pos[0] - rootPos[0], proj.pos[1] - rootPos[1], proj.pos[2] - rootPos[2]];
+            const lp = quatRotateVec(headingInv, rel);
+            const lv = quatRotateVec(headingInv, proj.vel);
+            obs[i*6+0] = lp[0]; obs[i*6+1] = lp[1]; obs[i*6+2] = lp[2];
+            obs[i*6+3] = lv[0]; obs[i*6+4] = lv[1]; obs[i*6+5] = lv[2];
+        }
+    }
+    return obs;
+}
+
+// GPC policies also observe the last frames of the character's state, and for each foot, whether it is on
+// the ground and the time since it last touched down and lifted off (see deepmimic_env.py: roll_contact_phase)
+function resetGPC() {
+    gpc = { hist: null, phase: null, codes: null, holdStep: 0, priorMs: 0, decoderMs: 0 };
+}
+
+function updateContactPhase() {
+    const feet = humanoidData.foot_body_ids;
+    const n = feet.length;
+    const contactH = humanoidData.contact_height;
+    const step = CONTROL_DT / humanoidData.contact_phase_max_time;
+    const first = gpc.phase === null;
+    if (first) gpc.phase = new Float32Array(3 * n);
+    for (let i = 0; i < n; i++) {
+        const footH = links[feet[i]].link.getGlobalPose().get_p().get_z();
+        const contact = footH < contactH;
+        if (first) {
+            // the times are not known at the start of an episode, so they start at the max time
+            gpc.phase[n + i] = 1.0;
+            gpc.phase[2 * n + i] = 1.0;
+        } else {
+            const prevContact = gpc.phase[i] > 0.5;
+            gpc.phase[n + i] = (contact && !prevContact) ? 0.0 : Math.min(gpc.phase[n + i] + step, 1.0);
+            gpc.phase[2 * n + i] = (!contact && prevContact) ? 0.0 : Math.min(gpc.phase[2 * n + i] + step, 1.0);
+        }
+        gpc.phase[i] = contact ? 1.0 : 0.0;
+    }
+}
+
+function buildObservation() {
+    const state = readCharState();
+    const base = buildBaseObs(state);
+    const taskObs = buildTaskObs(state);
+    const total = new Float32Array(humanoidData.obs_dim);
+    const baseDim = humanoidData.base_obs_dim;
+    total.set(base, 0);
+    let idx = baseDim;
+    if (humanoidData.model_kind === 'gpc') {
+        const numHist = humanoidData.char_obs_history;
+        if (numHist > 0) {
+            // most recent frame first, at the start of an episode the history is filled with the current frame
+            if (gpc.hist === null) {
+                gpc.hist = new Float32Array(numHist * baseDim);
+                for (let h = 0; h < numHist; h++) gpc.hist.set(base, h * baseDim);
+            }
+            total.set(gpc.hist, idx);
+            idx += numHist * baseDim;
+            gpc.hist.copyWithin(baseDim, 0, (numHist - 1) * baseDim);
+            gpc.hist.set(base, 0);
+        }
+        if (humanoidData.foot_body_ids.length > 0) {
+            updateContactPhase();
+            total.set(gpc.phase, idx);
+            idx += gpc.phase.length;
+        }
+    }
+    total.set(taskObs, idx);
+    return total;
+}
+
+async function runPolicy(obs) {
+    const t = new ort.Tensor('float32', obs, [1, humanoidData.obs_dim]);
+    if (humanoidData.model_kind === 'gpc') {
+        gpc.lastObs = obs;
+        if (!priorSession) {
+            const t0 = performance.now();
+            const r = await onnxSession.run({ obs: t });
+            gpc.decoderMs += 0.1 * (performance.now() - t0 - gpc.decoderMs);
+            return r.action.data;
+        }
+        // new codes are sampled from the prior every code_hold steps, and held in between
+        if (gpc.codes === null || gpc.holdStep % humanoidData.code_hold === 0) {
+            const u = new Float32Array(humanoidData.num_tokens);
+            for (let i = 0; i < u.length; i++) u[i] = Math.random();
+            const t0 = performance.now();
+            const pr = await priorSession.run({ obs: t, u: new ort.Tensor('float32', u, [1, u.length]) });
+            gpc.priorMs += 0.1 * (performance.now() - t0 - gpc.priorMs);
+            gpc.codes = pr.codes.data;
+        }
+        gpc.holdStep++;
+        const t1 = performance.now();
+        const codes = new ort.Tensor('float32', gpc.codes, [1, humanoidData.latent_dim]);
+        const r = await onnxSession.run({ obs: t, codes: codes });
+        gpc.decoderMs += 0.1 * (performance.now() - t1 - gpc.decoderMs);
+        return r.action.data;
+    }
+    const r = await onnxSession.run({ obs: t });
+    return r.action.data;
+}
+
+function applyActions(action) {
+    const axisEnums = [E_TWIST, E_SWING1, E_SWING2];
+    const bodyLinkMap = {};
+    for (const l of links) bodyLinkMap[l.name] = l.link;
+    const aLow = humanoidData.action_low, aHigh = humanoidData.action_high;
+    for (let i = 0; i < humanoidData.dofInfo.length; i++) {
+        const dof = humanoidData.dofInfo[i];
+        const childLink = bodyLinkMap[dof.child_body];
+        if (!childLink) continue;
+        try {
+            let a = action[i];
+            if (aLow && aHigh) a = Math.max(aLow[i], Math.min(aHigh[i], a));
+            childLink.getInboundJoint().setDriveTarget(axisEnums[dof.physx_axis], a);
+        } catch(e) {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task setup — one path per task_kind
+// ---------------------------------------------------------------------------
+function initTask() {
+    const kind = humanoidData.task_kind;
+    document.getElementById('modeDisplay').textContent = MODES[currentMode].label;
+    if (kind === 'location') initLocationTask();
+    else if (kind === 'steering') initSteeringTask();
+    else if (kind === 'dodgeball') initDodgeballTask();
+    else { task = {}; document.getElementById('taskInfo').textContent = 'No task'; }
+}
+
+function initLocationTask() {
+    const cfg = humanoidData.task_cfg;
+    task = { tarPos: [0,0,0], nextChange: 0 };
+    // Red disc marker
+    const geo = new THREE.CylinderGeometry(0.3, 0.3, 0.05, 24);
+    const mat = new THREE.MeshStandardMaterial({ color: 0xcc3333, emissive: 0x441111, roughness: 0.5 });
+    taskMarker = new THREE.Mesh(geo, mat);
+    taskMarker.castShadow = true;
+    taskMarker.rotation.x = Math.PI / 2;  // standing flat in Z-up world
+    worldGroup.add(taskMarker);
+    // Add a vertical pole so target is visible from far away
+    const poleGeo = new THREE.CylinderGeometry(0.04, 0.04, 1.2, 8);
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0xff5555 });
+    const pole = new THREE.Mesh(poleGeo, poleMat);
+    pole.position.set(0, 0, 0.6);
+    pole.rotation.x = Math.PI / 2;
+    taskMarker.add(pole);
+    pickLocationTarget();
+}
+
+function pickLocationTarget() {
+    const cfg = humanoidData.task_cfg;
+    const dMin = cfg.tar_dist_min || 1.0, dMax = cfg.tar_dist_max || 10.0;
+    const r = dMin + Math.random() * (dMax - dMin);
+    const theta = Math.random() * 2 * Math.PI;
+    const rp = links[0].link.getGlobalPose().get_p();
+    task.tarPos = [rp.get_x() + r*Math.cos(theta), rp.get_y() + r*Math.sin(theta), 0];
+    taskMarker.position.set(task.tarPos[0], task.tarPos[1], 0);
+    const tMin = cfg.tar_change_time_min || 5.0, tMax = cfg.tar_change_time_max || 10.0;
+    task.nextChange = simTime + tMin + Math.random() * (tMax - tMin);
+}
+
+function initSteeringTask() {
+    const cfg = humanoidData.task_cfg;
+    task = { tarDir: [1, 0], faceDir: [1, 0], tarSpeed: 1.0, nextChange: 0, manual: false, speed: 0, followInit: true };
+    initSteeringInput();
+    // Red arrow showing tar_dir, length scales with speed
+    const arrowGroup = new THREE.Group();
+    const shaftGeo = new THREE.CylinderGeometry(0.04, 0.04, 1.0, 12);
+    const shaftMat = new THREE.MeshStandardMaterial({ color: 0xcc3333, emissive: 0x441111 });
+    const shaft = new THREE.Mesh(shaftGeo, shaftMat);
+    shaft.position.set(0, 0.5, 0);
+    arrowGroup.add(shaft);
+    const tipGeo = new THREE.ConeGeometry(0.12, 0.25, 12);
+    const tip = new THREE.Mesh(tipGeo, shaftMat);
+    tip.position.set(0, 1.05, 0);
+    arrowGroup.add(tip);
+    taskMarker = arrowGroup;
+    worldGroup.add(taskMarker);
+    pickSteeringTarget();
+}
+
+// ---------------------------------------------------------------------------
+// Manual steering: WASD / arrow keys or a touch joystick, relative to the camera. The policies are trained
+// to face the direction that they move in, and with a minimum speed, so the character keeps walking
+// in its current direction when there is no input.
+// ---------------------------------------------------------------------------
+const steerInput = { keys: {}, joyX: 0, joyY: 0, walkSpeed: 1.6, runSpeed: 3.2 };
+let steerInputReady = false;
+
+function initSteeringInput() {
+    if (steerInputReady) return;
+    steerInputReady = true;
+    const isTouch = 'ontouchstart' in window;
+    document.getElementById(isTouch ? 'joystickZone' : 'controlsHud').style.display = 'block';
+
+    const steerKeys = ['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'shift'];
+    window.addEventListener('keydown', e => {
+        if (e.target.tagName === 'INPUT') return;
+        const k = e.key.toLowerCase();
+        if (!steerKeys.includes(k)) return;
+        steerInput.keys[k] = true;
+        if (k.startsWith('arrow')) e.preventDefault();
+    });
+    window.addEventListener('keydown', e => {
+        if (e.target.tagName === 'INPUT' || e.repeat) return;
+        const k = e.key.toLowerCase();
+        if (k === 'p') pushHumanoid(pushParams.strength);
+        if (k === 'k') pushHumanoid(pushParams.knockDown);
+    });
+    window.addEventListener('keyup', e => { steerInput.keys[e.key.toLowerCase()] = false; });
+    window.addEventListener('blur', () => { steerInput.keys = {}; });
+
+    const zone = document.getElementById('joystickZone');
+    const knob = document.getElementById('joystickKnob');
+    const maxR = 45;
+    let touchId = null, originX = 0, originY = 0;
+    const release = () => {
+        touchId = null;
+        knob.style.left = '45px'; knob.style.top = '45px';
+        steerInput.joyX = 0; steerInput.joyY = 0;
+    };
+    zone.addEventListener('touchstart', e => {
+        e.preventDefault();
+        const t = e.changedTouches[0];
+        touchId = t.identifier;
+        const rect = zone.getBoundingClientRect();
+        originX = rect.left + 70; originY = rect.top + 70;
+    }, { passive: false });
+    window.addEventListener('touchmove', e => {
+        if (touchId === null) return;
+        for (const t of e.changedTouches) {
+            if (t.identifier !== touchId) continue;
+            let dx = t.clientX - originX, dy = t.clientY - originY;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            if (dist > maxR) { dx = dx / dist * maxR; dy = dy / dist * maxR; }
+            knob.style.left = (45 + dx) + 'px'; knob.style.top = (45 + dy) + 'px';
+            steerInput.joyX = dx / maxR; steerInput.joyY = -dy / maxR;
+        }
+    }, { passive: true });
+    const onEnd = e => { for (const t of e.changedTouches) if (t.identifier === touchId) release(); };
+    window.addEventListener('touchend', onEnd);
+    window.addEventListener('touchcancel', onEnd);
+}
+
+function updateSteeringInput() {
+    const cfg = humanoidData.task_cfg;
+    const keys = steerInput.keys;
+    let ix = steerInput.joyX, iy = steerInput.joyY;
+    if (keys['w'] || keys['arrowup']) iy += 1;
+    if (keys['s'] || keys['arrowdown']) iy -= 1;
+    if (keys['a'] || keys['arrowleft']) ix -= 1;
+    if (keys['d'] || keys['arrowright']) ix += 1;
+    const mag = Math.min(Math.sqrt(ix * ix + iy * iy), 1);
+    if (mag < 0.15) {
+        // without input, the character continues in its current direction at the walking speed
+        if (task.manual) task.tarSpeed = Math.min(Math.max(steerInput.walkSpeed, cfg.tar_speed_min || 0.5), cfg.tar_speed_max || 5.0);
+        return;
+    }
+
+    // forward is the direction that the camera looks in, projected on the ground
+    // the world is Z-up, and it is displayed with (x, y, z) -> (x, z, -y)
+    let fx = controls.target.x - camera.position.x;
+    let fy = -(controls.target.z - camera.position.z);
+    const fLen = Math.sqrt(fx * fx + fy * fy) || 1;
+    fx /= fLen; fy /= fLen;
+    const rx = fy, ry = -fx;
+    let dx = fx * iy + rx * ix, dy = fy * iy + ry * ix;
+    const dLen = Math.sqrt(dx * dx + dy * dy) || 1;
+    dx /= dLen; dy /= dLen;
+
+    const speedMin = cfg.tar_speed_min || 0.5, speedMax = cfg.tar_speed_max || 5.0;
+    const usingJoystick = Math.abs(steerInput.joyX) + Math.abs(steerInput.joyY) > 0;
+    let speed;
+    if (usingJoystick) speed = speedMin + (speedMax - speedMin) * Math.max(0, (mag - 0.15) / 0.85);
+    else speed = keys['shift'] ? steerInput.runSpeed : steerInput.walkSpeed;
+
+    task.manual = true;
+    task.tarDir = [dx, dy];
+    task.faceDir = [dx, dy];
+    task.tarSpeed = Math.min(Math.max(speed, speedMin), speedMax);
+}
+
+function pickSteeringTarget() {
+    const cfg = humanoidData.task_cfg;
+    if (task.followInit && humanoidData.init_vel) {
+        // the first command after a reset continues in the direction that the character starts moving in
+        task.followInit = false;
+        // the state can specify the command that it was recorded with, otherwise the command follows its velocity
+        const c = humanoidData.init_cmd;
+        const v = c ? [c[0] * c[2], c[1] * c[2]] : humanoidData.init_vel;
+        const speed = Math.sqrt(v[0] * v[0] + v[1] * v[1]);
+        if (speed > 0.1) {
+            task.tarDir = [v[0] / speed, v[1] / speed];
+            task.faceDir = task.tarDir.slice();
+            task.tarSpeed = Math.min(Math.max(speed, cfg.tar_speed_min || 0.5), cfg.tar_speed_max || 5.0);
+            task.nextChange = simTime + 3.0;
+            return;
+        }
+    }
+    task.tarSpeed = (cfg.tar_speed_min || 0.5) + Math.random() * ((cfg.tar_speed_max || 5.0) - (cfg.tar_speed_min || 0.5));
+    const theta = (Math.random() * 2 - 1) * Math.PI;
+    task.tarDir = [Math.cos(theta), Math.sin(theta)];
+    if (cfg.rand_face_dir) {
+        const fa = (Math.random() * 2 - 1) * Math.PI;
+        task.faceDir = [Math.cos(fa), Math.sin(fa)];
+    } else {
+        task.faceDir = task.tarDir.slice();
+    }
+    const tMin = cfg.tar_change_time_min || 4.0, tMax = cfg.tar_change_time_max || 7.0;
+    task.nextChange = simTime + tMin + Math.random() * (tMax - tMin);
+}
+
+function initDodgeballTask() {
+    const cfg = humanoidData.task_cfg;
+    task = { projectiles: [], nextLaunch: 1.0 + Math.random() * 3.0 };
+    const num = cfg.num_projectiles || 1;
+    for (let i = 0; i < num; i++) {
+        // Sphere projectile (PhysX dynamic actor + three.js mesh)
+        const radius = 0.15;
+        const geo = new THREE.SphereGeometry(radius, 16, 12);
+        const mat = new THREE.MeshStandardMaterial({ color: 0xee4422, emissive: 0x441111, roughness: 0.3 });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.castShadow = true;
+        worldGroup.add(mesh);
+
+        const shape = physics.createShape(new PhysX.PxSphereGeometry(radius), material, true,
+            new PhysX.PxShapeFlags(SHAPE_FLAGS_VAL));
+        // Projectile filter: group 4, collide with ground (1) + character (2) — NOT other projectiles
+        shape.setSimulationFilterData(new PhysX.PxFilterData(4, 3, 0, 0));
+        // Park inactive projectile far horizontally + slightly elevated so obs values stay
+        // bounded for the "no threat" case. Uses kinematic flag to freeze it in place.
+        const pose = new PhysX.PxTransform(new PhysX.PxVec3(20 + i * 2, 0, 1), new PhysX.PxQuat(0, 0, 0, 1));
+        const actor = physics.createRigidDynamic(pose);
+        actor.attachShape(shape);
+        PhysX.PxRigidBodyExt.prototype.setMassAndUpdateInertia(actor, 0.45);
+        actor.setRigidBodyFlag(PhysX.PxRigidBodyFlagEnum.eKINEMATIC, true);
+        actor.setLinearVelocity(new PhysX.PxVec3(0, 0, 0));
+        pxScene.addActor(actor);
+
+        task.projectiles.push({ pos: [20 + i * 2, 0, 1], vel: [0, 0, 0], mesh, actor, active: false });
+    }
+}
+
+function launchProjectile(proj) {
+    const cfg = humanoidData.task_cfg;
+    const tarBody = cfg.proj_target_body || 'torso';
+    const bodyNames = humanoidData.bodies.map(b => b.name);
+    const tarIdx = Math.max(0, bodyNames.indexOf(tarBody));
+    const tarPx = links[tarIdx].link.getGlobalPose().get_p();
+    const tarPos = [tarPx.get_x(), tarPx.get_y(), tarPx.get_z()];
+    const dist = (cfg.proj_dist_min || 8.0) + Math.random() * ((cfg.proj_dist_max || 10.0) - (cfg.proj_dist_min || 8.0));
+    const theta = Math.random() * 2 * Math.PI;
+    const launchPos = [tarPos[0] + dist*Math.cos(theta), tarPos[1] + dist*Math.sin(theta), tarPos[2] + 0.2];
+    const speed = (cfg.proj_speed_min || 12.0) + Math.random() * ((cfg.proj_speed_max || 15.0) - (cfg.proj_speed_min || 12.0));
+    const flightTime = dist / speed;
+    const dx = tarPos[0] - launchPos[0], dy = tarPos[1] - launchPos[1], dz = tarPos[2] - launchPos[2];
+    const vx = dx / flightTime;
+    const vy = dy / flightTime;
+    const vz = (dz + 0.5 * 9.81 * flightTime * flightTime) / flightTime;
+    // Switch from kinematic (parked) to dynamic for the launch
+    proj.actor.setRigidBodyFlag(PhysX.PxRigidBodyFlagEnum.eKINEMATIC, false);
+    proj.actor.setGlobalPose(new PhysX.PxTransform(new PhysX.PxVec3(launchPos[0], launchPos[1], launchPos[2]), new PhysX.PxQuat(0, 0, 0, 1)), true);
+    proj.actor.setLinearVelocity(new PhysX.PxVec3(vx, vy, vz), true);
+    proj.actor.setAngularVelocity(new PhysX.PxVec3(0, 0, 0), true);
+    proj.active = true;
+}
+
+function updateTask() {
+    const kind = humanoidData.task_kind;
+    if (kind === 'location') {
+        if (simTime >= task.nextChange) pickLocationTarget();
+        const rp = links[0].link.getGlobalPose().get_p();
+        const dx = task.tarPos[0] - rp.get_x(), dy = task.tarPos[1] - rp.get_y();
+        const dist = Math.sqrt(dx*dx + dy*dy);
+        document.getElementById('taskInfo').textContent =
+            `Target: (${task.tarPos[0].toFixed(1)}, ${task.tarPos[1].toFixed(1)})  dist=${dist.toFixed(2)}m`;
+    } else if (kind === 'steering') {
+        updateSteeringInput();
+        if (!task.manual && simTime >= task.nextChange) pickSteeringTarget();
+        // Move arrow to track character root (1m ahead of root, oriented along tarDir)
+        const rp = links[0].link.getGlobalPose().get_p();
+        const ang = Math.atan2(task.tarDir[1], task.tarDir[0]);
+        // Position arrow at root + offset, oriented along tarDir; arrow is built along +Y, so rotate around Z by ang - π/2
+        taskMarker.position.set(rp.get_x(), rp.get_y(), 0.05);
+        taskMarker.rotation.set(0, 0, ang - Math.PI / 2);
+        taskMarker.scale.set(1, Math.max(0.3, task.tarSpeed * 0.4), 1);
+        const rv = links[0].link.getLinearVelocity();
+        task.speed += 0.1 * (Math.sqrt(rv.get_x() ** 2 + rv.get_y() ** 2) - task.speed);
+        let info = `${task.manual ? 'Manual' : 'Random'} command: ${task.tarSpeed.toFixed(1)} m/s, moving at ${task.speed.toFixed(1)} m/s`;
+        if (gpc) info += `  |  policy ${(gpc.priorMs / humanoidData.code_hold + gpc.decoderMs).toFixed(1)} ms/step`;
+        document.getElementById('taskInfo').textContent = info;
+    } else if (kind === 'dodgeball') {
+        let active = 0;
+        for (const proj of task.projectiles) {
+            const pose = proj.actor.getGlobalPose();
+            const px = pose.get_p();
+            proj.pos = [px.get_x(), px.get_y(), px.get_z()];
+            const lv = proj.actor.getLinearVelocity();
+            proj.vel = [lv.get_x(), lv.get_y(), lv.get_z()];
+            proj.mesh.position.set(proj.pos[0], proj.pos[1], proj.pos[2]);
+            // Recycle if it has settled or moved far from origin
+            if (proj.active) {
+                const speed = Math.sqrt(proj.vel[0]**2 + proj.vel[1]**2 + proj.vel[2]**2);
+                if (proj.pos[2] < -0.5 || (proj.pos[2] < 0.3 && speed < 1.0)) {
+                    proj.active = false;
+                    // Park as kinematic far away — keeps obs values bounded for the policy
+                    proj.actor.setLinearVelocity(new PhysX.PxVec3(0, 0, 0), true);
+                    proj.actor.setAngularVelocity(new PhysX.PxVec3(0, 0, 0), true);
+                    proj.actor.setRigidBodyFlag(PhysX.PxRigidBodyFlagEnum.eKINEMATIC, true);
+                    proj.actor.setKinematicTarget(new PhysX.PxTransform(new PhysX.PxVec3(20 + Math.random() * 4, 0, 1), new PhysX.PxQuat(0, 0, 0, 1)));
+                }
+            }
+            if (proj.active) active++;
+        }
+        if (active === 0 && simTime >= task.nextLaunch) {
+            const cfg = humanoidData.task_cfg;
+            for (const proj of task.projectiles) if (!proj.active) { launchProjectile(proj); break; }
+            const tMin = cfg.proj_trigger_time_min || 1.0, tMax = cfg.proj_trigger_time_max || 4.0;
+            task.nextLaunch = simTime + tMin + Math.random() * (tMax - tMin);
+        }
+        document.getElementById('taskInfo').textContent = `Projectiles active: ${active}/${task.projectiles.length}`;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reset
+// ---------------------------------------------------------------------------
+const _postResetHooks = [];
+function resetHumanoid() {
+    pxScene.removeArticulation(articulation);
+    for (const e of links) if (e.meshGroup) worldGroup.remove(e.meshGroup);
+    links = [];
+    buildArticulation();
+    for (let bi = 0; bi < humanoidData.bodies.length; bi++) {
+        const group = makeBodyMesh(humanoidData.bodies[bi]);
+        worldGroup.add(group);
+        links[bi].meshGroup = group;
+    }
+    for (const hook of _postResetHooks) hook();
+}
+
+// ---------------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------------
+async function mainLoop(timestamp) {
+    if (!running) return;
+    frameCount++;
+    if (timestamp - lastFpsTime > 1000) {
+        document.getElementById('fpsDisplay').textContent = `FPS: ${frameCount}`;
+        frameCount = 0; lastFpsTime = timestamp;
+    }
+    if (!window._lastSimTimestamp) window._lastSimTimestamp = timestamp;
+    const realDT = Math.min((timestamp - window._lastSimTimestamp) / 1000, 0.1);
+    window._lastSimTimestamp = timestamp;
+    if (!window._simAccum) window._simAccum = 0;
+    window._simAccum += realDT * timeScale;
+
+    let stepsThisFrame = 0;
+    while (window._simAccum >= DT && stepsThisFrame < 8) {
+        window._simAccum -= DT;
+        stepsThisFrame++;
+        if (!window._physStepCount) window._physStepCount = 0;
+        window._physStepCount++;
+        if (window._physStepCount >= numSubsteps) {
+            window._physStepCount = 0;
+            simTime += CONTROL_DT;
+            updateTask();
+            if (policyEnabled) {
+                try {
+                    const obs = buildObservation();
+                    const replay = window._replay;
+                    if (replay && replay.i < replay.actions.length) {
+                        // debugging: replays recorded actions instead of the policy, and logs the root and the DOFs
+                        const rp = links[0].link.getGlobalPose();
+                        const p = rp.get_p(), q = rp.get_q();
+                        replay.log.push([p.get_x(), p.get_y(), p.get_z(), q.get_x(), q.get_y(), q.get_z(), q.get_w()]);
+                        if (replay.obs) replay.obs.push(Array.from(obs));
+                        currentAction = Float32Array.from(replay.actions[replay.i++]);
+                    } else {
+                        currentAction = await runPolicy(obs);
+                    }
+                    if (currentAction) applyActions(currentAction);
+                } catch (e) {
+                    if (!window._policyErrCount) window._policyErrCount = 0;
+                    if (++window._policyErrCount <= 3) console.error('Policy error:', e);
+                }
+            } else {
+                applyActions(new Float32Array(humanoidData.init_dof_pos || humanoidData.act_dim));
+            }
+        }
+        pxScene.simulate(DT);
+        pxScene.fetchResults(true);
+        if (restoreGroundAfterStep) { restoreGround(); restoreGroundAfterStep = false; }
+    }
+    try {
+        const rz = links[0].link.getGlobalPose().get_p().get_z();
+        if (resetGraceFrames > 0) resetGraceFrames--;
+        else if (isNaN(rz) || Math.abs(rz) > 50 || rz < -1) { resetHumanoid(); resetGraceFrames = RESET_GRACE; }
+    } catch(e) {}
+    {
+        const rp = links[0].link.getGlobalPose().get_p();
+        const prevTarget = controls.target.clone();
+        controls.target.lerp(new THREE.Vector3(rp.get_x(), Math.max(rp.get_z(), 0.5), -rp.get_y()), 0.05);
+        // in the steering tasks the camera follows the character, so that the view stays the same while walking
+        if (humanoidData.task_kind === 'steering') camera.position.add(controls.target.clone().sub(prevTarget));
+        // the GPC policies cannot get up, the character is reset once it has been on the ground for a while
+        if (gpc && !MODES[currentMode].getup) {
+            gpc.downTime = (rp.get_z() < 0.5) ? (gpc.downTime || 0) + realDT : 0;
+            if (gpc.downTime > 2.0) {
+                // survival time of each episode, for measuring how often the policy falls
+                episodeLog.push({ init: humanoidData.init_state_id, time: simTime - episodeStart - gpc.downTime });
+                resetHumanoid(); resetGraceFrames = RESET_GRACE;
+                episodeStart = simTime;
+            }
+        } else if (MODES[currentMode].resetOnFall) {
+            window._downTime = (rp.get_z() < 0.5) ? (window._downTime || 0) + realDT : 0;
+            if (window._downTime > 2.0) { window._downTime = 0; resetHumanoid(); resetGraceFrames = RESET_GRACE; }
+        }
+    }
+    updateMeshes();
+    controls.update();
+    renderer.render(scene3d, camera);
+    requestAnimationFrame(mainLoop);
+}
+
+// ---------------------------------------------------------------------------
+// Init
+// ---------------------------------------------------------------------------
+async function init() {
+    try {
+        await Promise.all([loadOnnxModel(), initPhysX()]);
+        setStatus('Building character...');
+        buildArticulation();
+        initThreeJS();
+        if (humanoidData.model_kind === 'gpc') resetGPC();
+        initTask();
+        document.getElementById('overlay').style.display = 'none';
+        // Debug handles
+        window._mk = { resetHumanoid, get gpc() { return gpc; }, get task() { return task; }, camera, controls, get links() { return links; }, get simTime() { return simTime; }, episodeLog, steerInput, pushHumanoid, pushParams, humanoidData, modelMeta, articulation, pxScene, task, buildObservation, runPolicy, applyActions, MODES, currentMode };
+
+        const gui = new GUI({ title: 'SMP Demo' });
+        const guiParams = {
+            mode: currentMode,
+            reset: resetHumanoid,
+            drives: drivesEnabled,
+            policy: policyEnabled,
+            gravity: gravityEnabled,
+            substeps: numSubsteps,
+            timeScale: 1.0,
+        };
+        gui.add(guiParams, 'mode', Object.fromEntries(Object.entries(MODES).map(([k,v])=>[v.label, k])))
+            .name('Task').onChange(v => {
+                location.href = `?mode=${v}`;
+            });
+        gui.add(guiParams, 'reset').name('Reset');
+        const sim = gui.addFolder('Simulation');
+        sim.add(guiParams, 'drives').onChange(v => { drivesEnabled = v; applyDriveParams(); });
+        sim.add(guiParams, 'policy').name('NN Policy').onChange(v => { policyEnabled = v; });
+        sim.add(guiParams, 'gravity').onChange(v => setGravity(v));
+        sim.add(guiParams, 'substeps', 1, 8, 1).onChange(v => { numSubsteps = v; });
+        sim.add(guiParams, 'timeScale', 0.1, 2.0, 0.1).name('Time Scale').onChange(v => { timeScale = v; });
+
+        if (humanoidData.task_kind === 'location') {
+            gui.add({ newTarget: pickLocationTarget }, 'newTarget').name('New Target');
+        } else if (humanoidData.task_kind === 'steering') {
+            gui.add({ newTarget: () => { task.manual = false; pickSteeringTarget(); } }, 'newTarget').name('Random Commands');
+            gui.add(steerInput, 'walkSpeed', humanoidData.task_cfg.tar_speed_min || 0.5, humanoidData.task_cfg.tar_speed_max || 5.0, 0.1).name('Walk Speed');
+            gui.add(pushParams, 'strength', 0.2, 4.0, 0.1).name('Push Speed (m/s)');
+            gui.add({ push: () => pushHumanoid(pushParams.strength) }, 'push').name('Push (P)');
+            gui.add({ knock: () => pushHumanoid(pushParams.knockDown) }, 'knock').name('Knock Down (K)');
+            gui.add(steerInput, 'runSpeed', humanoidData.task_cfg.tar_speed_min || 0.5, humanoidData.task_cfg.tar_speed_max || 5.0, 0.1).name('Run Speed');
+        } else if (humanoidData.task_kind === 'dodgeball') {
+            gui.add({ launch: () => {
+                for (const p of task.projectiles) if (!p.active) { launchProjectile(p); break; }
+            } }, 'launch').name('Launch Ball');
+        }
+
+        _postResetHooks.push(() => {
+            if (gpc) resetGPC();
+            if (humanoidData.task_kind === 'steering' && humanoidData.init_vel) {
+                task.manual = false; task.followInit = true; pickSteeringTarget();
+            }
+            applyDriveParams();
+            setGravity(guiParams.gravity);
+        });
+
+        running = true;
+        lastFpsTime = performance.now();
+        requestAnimationFrame(mainLoop);
+        console.log('SMP demo running:', currentMode);
+    } catch (err) {
+        setStatus('Error: ' + err.message);
+        console.error(err);
+    }
+}
+init();
+</script>
+</body>
+</html>

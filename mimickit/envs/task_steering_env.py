@@ -20,6 +20,11 @@ class TaskSteeringEnv(smp_env.SMPEnv):
 
         self._reward_steering_vel_scale = float(env_config["reward_steering_vel_scale"])
 
+        # when the root of the character is lower than reward_min_root_h, the task reward is replaced by a 
+        # reward for raising the root, so that a character that has fallen is rewarded for getting up
+        self._reward_min_root_h = float(env_config.get("reward_min_root_h", 0.0)) # m
+        self._reward_getup_w = float(env_config.get("reward_getup_w", 0.3))
+
         super().__init__(env_config=env_config, engine_config=engine_config,
                          num_envs=num_envs, device=device, visualize=visualize,
                          record_video=record_video)
@@ -239,6 +244,11 @@ class TaskSteeringEnv(smp_env.SMPEnv):
                                                       vel_err_scale=self._reward_steering_vel_scale,
                                                       tar_reward_w=self._reward_steering_tar_w,
                                                       face_reward_w=self._reward_steering_face_w)
+
+        if (self._reward_min_root_h > 0.0):
+            root_h = char_root_pos[:, 2]
+            getup_reward = self._reward_getup_w * torch.clamp(root_h / self._reward_min_root_h, 0.0, 1.0)
+            self._reward_buf[:] = torch.where(root_h >= self._reward_min_root_h, self._reward_buf, getup_reward)
         return
     
     def _update_misc(self):

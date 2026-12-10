@@ -46,7 +46,8 @@ class PPOAgent(base_agent.BaseAgent):
         actor_config = config["actor_optimizer"]
         actor_params = list(self._model.get_actor_params())
         actor_params = [p for p in actor_params if p.requires_grad]
-        self._actor_optimizer = mp_optimizer.MPOptimizer(actor_config, actor_params)
+        self._actor_optimizer = mp_optimizer.MPOptimizer(actor_config, actor_params,
+                                                         self._model.get_actor_hidden_params())
         
         critic_config = config["critic_optimizer"]
         critic_params = list(self._model.get_critic_params())

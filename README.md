@@ -16,6 +16,10 @@ Instructions for each method are available here:
 - [LCP - Lipschitz-Constrained Policies](docs/README_LCP.md)
 - [ADD - Adversarial Differential Discriminator](docs/README_ADD.md)
 - [SMP - Score-Matching Motion Priors](docs/README_SMP.md)
+- [SuperMimic - Differentiable World Model](docs/README_SuperMimic.md)
+- [GPC - Generative Pretrained Controller](docs/README_GPC.md)
+
+A summary of the SuperMimic, GPC, robustness and web demo work on this branch is in [docs/WORK_SUMMARY.md](docs/WORK_SUMMARY.md).
 
 ---
 
@@ -73,6 +77,7 @@ python mimickit/run.py --mode train --num_envs 4096 --engine_config data/engines
 - `--out_dir` the output directory where the models and logs will be saved.
 - `--logger` the logger used to record training stats. The options are text `txt`, TensorBoard `tb`, or `wandb`.
 - `--video` either `true` or `false` to enable headless video recording, which are then recorded by the logger.
+- `--tf32` either `true` or `false` to allow TF32 matrix multiplications on Nvidia GPUs, which speeds up network updates at slightly lower precision. Enabled by default.
 
 Instead of specifying all arguments through the command line, arguments can also be loaded from an `arg_file`:
 ```

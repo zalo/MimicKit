@@ -35,6 +35,15 @@ def build_agent(agent_file, env, device):
     elif (agent_name == "LCP"):
         import learning.lcp_agent as lcp_agent
         agent = lcp_agent.LCPAgent(config=agent_config, env=env, device=device)
+    elif (agent_name == "SuperMimic"):
+        import learning.supermimic_agent as supermimic_agent
+        agent = supermimic_agent.SuperMimicAgent(config=agent_config, env=env, device=device)
+    elif (agent_name == "GPCPrior"):
+        import learning.gpc_prior_agent as gpc_prior_agent
+        agent = gpc_prior_agent.GPCPriorAgent(config=agent_config, env=env, device=device)
+    elif (agent_name == "GPCAdapter"):
+        import learning.gpc_adapter_agent as gpc_adapter_agent
+        agent = gpc_adapter_agent.GPCAdapterAgent(config=agent_config, env=env, device=device)
     else:
         assert(False), "Unsupported agent: {}".format(agent_name)
 

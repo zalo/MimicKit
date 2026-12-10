@@ -2,6 +2,7 @@ import gymnasium.spaces as spaces
 import numpy as np
 import torch
 
+import envs.base_env as base_env
 import envs.deepmimic_env as deepmimic_env
 import util.circular_buffer as circular_buffer
 import util.torch_util as torch_util
@@ -277,9 +278,21 @@ class AMPEnv(deepmimic_env.DeepMimicEnv):
                                          motion_len=motion_len,
                                          motion_len_term=motion_len_term,
                                          track_root=track_root)
+
+        if (self._enable_fall_init()):
+            # episodes that start from a fallen state are not terminated early while the character gets up
+            grace = torch.logical_and(self._time_buf < self._fall_grace_time, 
+                                      self._done_buf == base_env.DoneFlags.FAIL.value)
+            self._done_buf[grace] = base_env.DoneFlags.NULL.value
         return
 
     def _update_reward(self):
+        return
+    
+    def _build_reset_sampler(self):
+        # the reset sampler relies on the tracking reward, which is not available in this env
+        assert(self._reset_sampler_config is None), "The reset sampler is not supported for this env"
+        super()._build_reset_sampler()
         return
     
     def _reset_envs(self, env_ids):

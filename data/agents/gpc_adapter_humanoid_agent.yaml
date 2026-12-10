@@ -1,0 +1,44 @@
+agent_name: "GPCAdapter"
+
+# frozen prior over the codes of the tracking policy
+prior_agent_config: "output/gpc_prior/agent_config.yaml"
+prior_model_file: "output/gpc_prior/model.pt"
+
+model:
+  adapter_rank: 32
+  adapter_alpha: 64.0
+  critic_net: "fc_2layers_1024units"
+
+actor_optimizer:
+    type: "Adam"
+    learning_rate: 1e-3
+    grad_clip: 25.0
+
+critic_optimizer:
+    type: "Adam"
+    learning_rate: 1e-4
+    grad_clip: 25.0
+
+discount: 0.99
+steps_per_iter: 16
+iters_per_output: 100
+test_episodes: 32
+normalizer_samples: 100000000
+use_mixed_precision: true
+
+actor_epochs: 2
+actor_batch_size: 0.5
+critic_epochs: 2
+critic_batch_size: 0.5
+
+td_lambda: 0.95
+ppo_clip_ratio: 0.2
+norm_adv_clip: 4.0
+action_bound_weight: 0.0
+action_entropy_weight: 0.0
+action_reg_weight: 0.0
+
+kl_weight: 0.1
+update_kl_max: 0.03
+scale_adv: False
+test_top_p: 1.0

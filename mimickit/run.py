@@ -101,6 +101,13 @@ def disable_torch_compile():
         torch._dynamo.config.disable = True
     return
 
+def set_tf32(enable):
+    # TF32 runs float32 matmuls and convolutions on tensor cores, which is
+    # substantially faster on recent Nvidia GPUs at slightly lower precision
+    torch.backends.cuda.matmul.allow_tf32 = enable
+    torch.backends.cudnn.allow_tf32 = enable
+    return
+
 def run(rank, num_procs, device, master_port, args):
     mode = args.parse_string("mode", "train")
     num_envs = args.parse_int("num_envs", 1)
@@ -111,6 +118,8 @@ def run(rank, num_procs, device, master_port, args):
     out_dir = args.parse_string("out_dir", "output/")
     save_int_models = args.parse_bool("save_int_models", False)
     max_samples = args.parse_int("max_samples", np.iinfo(np.int64).max)
+
+    set_tf32(args.parse_bool("tf32", True))
 
     if (visualize):
         # disable torch compile when visualizations are on for faster startup

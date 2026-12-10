@@ -1,0 +1,30 @@
+agent_name: "GPCPrior"
+
+# frozen tracking policy that was trained with a discrete bottleneck
+tracker_agent_config: "output/gpc_tracker/agent_config.yaml"
+tracker_model_file: "output/gpc_tracker/model.pt"
+
+model:
+  prior_width: 512
+  prior_ff_size: 2048
+  prior_layers: 3
+  prior_heads: 8
+  prior_dropout: 0.1
+  token_group_size: 4
+
+optimizer:
+    type: "Adam"
+    learning_rate: 1e-4
+    weight_decay: 0.01
+    grad_clip: 100.0
+
+discount: 0.99
+steps_per_iter: 64
+iters_per_output: 50
+test_episodes: 32
+use_mixed_precision: true
+
+batch_size: 1024
+label_smoothing: 0.01
+top_p: 0.9
+temperature: 1.0

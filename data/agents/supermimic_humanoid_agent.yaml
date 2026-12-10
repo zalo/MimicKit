@@ -1,0 +1,53 @@
+agent_name: "SuperMimic"
+
+model:
+  actor_net: "fc_2layers_1024units"
+  actor_init_output_scale: 0.01
+  actor_std_type: "FIXED"
+  action_std: 0.05
+  
+  critic_net: "fc_2layers_1024units"
+
+  dyn_layers: [1024, 1024, 1024]
+  term_net: "fc_2layers_256units"
+
+actor_optimizer:
+    type: "Adam"
+    learning_rate: 2e-4
+    grad_clip: 1.0
+    nan_guard: True
+    
+critic_optimizer:
+    type: "Adam"
+    learning_rate: 2e-4
+    grad_clip: 1.0
+    nan_guard: True
+
+wm_optimizer:
+    type: "Adam"
+    learning_rate: 2e-4
+    grad_clip: 1.0
+    nan_guard: True
+
+discount: 0.99
+steps_per_iter: 2
+iters_per_output: 500
+test_episodes: 32
+normalizer_samples: 100000000
+
+replay_buffer_length: 500
+warmup_steps: 64
+
+wm_window: 8
+wm_batch_size: 2048
+wm_updates: 10
+
+imag_horizon: 32
+imag_batch_size: 4096
+policy_updates: 1
+
+critic_epochs: 2
+critic_minibatches: 4
+
+td_lambda: 0.95
+action_bound_weight: 10.0

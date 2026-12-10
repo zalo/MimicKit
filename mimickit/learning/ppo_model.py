@@ -28,6 +28,13 @@ class PPOModel(base_model.BaseModel):
     def get_critic_params(self):
         params = list(self._critic_layers.parameters()) + list(self._critic_out.parameters())
         return params
+
+    def get_actor_hidden_params(self):
+        # weight matrices of the hidden layers of the actor, excluding the first layer, 
+        # which can be updated with Muon
+        linears = [m for m in self._actor_layers.modules() if isinstance(m, torch.nn.Linear)]
+        params = [m.weight for m in linears[1:]]
+        return params
     
     def _build_nets(self, config, env):
         self._build_actor(config, env)

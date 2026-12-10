@@ -1,0 +1,12 @@
+engine_name: "isaac_gym"
+    
+control_mode: "pos"
+control_freq: 30
+sim_freq: 120
+env_spacing: 5
+    
+ground_contact_height: 0.3
+rand_drive_gain: [0.75, 1.25]
+rand_torque_limit_prob: 0.6
+rand_torque_limit_scale: [0.8, 1.5]
+rand_friction: [0.6, 1.4]

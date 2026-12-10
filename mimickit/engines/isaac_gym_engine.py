@@ -61,6 +61,24 @@ class IsaacGymEngine(engine.Engine):
         if (visualize):
             record_video = False
 
+        # physics variations, for testing how sensitive a policy is to the dynamics
+        self._ground_friction = config.get("ground_friction", 1.0)
+        self._self_collisions = config.get("self_collisions", True)
+        self._drive_torque_limits = config.get("drive_torque_limits", False) # limit the PD drives to the motor efforts
+        self._drive_gain_scale = config.get("drive_gain_scale", 1.0)
+
+        # domain randomization: every environment draws its own dynamics when it is created, so that a policy
+        # does not depend on the exact dynamics of this simulator.
+        #   rand_drive_gain: [min, max] scale of the stiffness and the damping of the PD drives, drawn separately
+        #   rand_torque_limit_prob: share of the environments where the drives are limited to the motor efforts
+        #   rand_torque_limit_scale: [min, max] scale of those limits
+        #   rand_friction: [min, max] friction of the shapes of the articulated objects
+        self._rand_drive_gain = config.get("rand_drive_gain", None)
+        self._rand_torque_limit_prob = config.get("rand_torque_limit_prob", 0.0)
+        self._rand_torque_limit_scale = config.get("rand_torque_limit_scale", [1.0, 1.0])
+        self._rand_friction = config.get("rand_friction", None)
+        self._rand_gen = np.random.RandomState(config.get("rand_dynamics_seed", 0))
+
         self._timestep = 1.0 / control_freq
         self._sim_steps = int(sim_freq / control_freq)
         sim_timestep = 1.0 / sim_freq
@@ -166,7 +184,7 @@ class IsaacGymEngine(engine.Engine):
         else:
             col_group = env_id
 
-        if (enable_self_collisions):
+        if (enable_self_collisions and self._self_collisions):
             col_filter = 0
         else:
             col_filter = 1
@@ -205,6 +223,13 @@ class IsaacGymEngine(engine.Engine):
         drive_mode = self._control_mode_to_drive_mode(control_mode)
         dof_props["driveMode"] = drive_mode
         self._modify_control_mode_dof_props(control_mode, dof_props)
+        if (self._drive_torque_limits and len(torque_lim) == len(dof_props)):
+            dof_props["effort"] = torque_lim
+        if (self._drive_gain_scale != 1.0):
+            dof_props["stiffness"] = self._drive_gain_scale * dof_props["stiffness"]
+            dof_props["damping"] = self._drive_gain_scale * dof_props["damping"]
+        if (obj_type == engine.ObjType.articulated and not is_visual and not disable_motors):
+            self._randomize_dynamics(env_ptr, obj_id, dof_props, torque_lim)
 
         self._gym.set_actor_dof_properties(env_ptr, obj_id, dof_props)
 
@@ -218,6 +243,26 @@ class IsaacGymEngine(engine.Engine):
 
         return obj_id
         
+    def _randomize_dynamics(self, env_ptr, obj_id, dof_props, torque_lim):
+        rng = self._rand_gen
+        if (self._rand_drive_gain is not None):
+            low, high = self._rand_drive_gain
+            dof_props["stiffness"] = rng.uniform(low, high) * dof_props["stiffness"]
+            dof_props["damping"] = rng.uniform(low, high) * dof_props["damping"]
+
+        if (rng.uniform() < self._rand_torque_limit_prob and len(torque_lim) == len(dof_props)):
+            low, high = self._rand_torque_limit_scale
+            dof_props["effort"] = rng.uniform(low, high) * torque_lim
+
+        if (self._rand_friction is not None):
+            low, high = self._rand_friction
+            friction = rng.uniform(low, high)
+            shape_props = self._gym.get_actor_rigid_shape_properties(env_ptr, obj_id)
+            for prop in shape_props:
+                prop.friction = friction
+            self._gym.set_actor_rigid_shape_properties(env_ptr, obj_id, shape_props)
+        return
+
     def set_camera_pose(self, pos, look_at):
         self._gym.viewer_camera_look_at(self._viewer, None, 
                                       gymapi.Vec3(pos[0], pos[1], pos[2]),
@@ -533,8 +578,8 @@ class IsaacGymEngine(engine.Engine):
     def _build_ground(self):
         plane_params = gymapi.PlaneParams()
         plane_params.normal = gymapi.Vec3(0.0, 0.0, 1.0)
-        plane_params.static_friction = 1.0
-        plane_params.dynamic_friction = 1.0
+        plane_params.static_friction = self._ground_friction
+        plane_params.dynamic_friction = self._ground_friction
         plane_params.restitution = 0.0
 
         self._gym.add_ground(self._sim, plane_params)

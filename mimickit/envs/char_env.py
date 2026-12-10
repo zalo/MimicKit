@@ -19,6 +19,8 @@ class CharEnv(sim_env.SimEnv):
         self._global_obs = env_config["global_obs"]
         self._root_height_obs = env_config.get("root_height_obs", True)
         self._zero_center_action = env_config.get("zero_center_action", False)
+        # noise that is added to the actions before they are applied, as a stand-in for unmodelled dynamics
+        self._action_noise_std = env_config.get("action_noise_std", 0.0)
         
         super().__init__(env_config=env_config, engine_config=engine_config,
                          num_envs=num_envs, device=device, visualize=visualize, 
@@ -279,6 +281,31 @@ class CharEnv(sim_env.SimEnv):
                                root_height_obs=self._root_height_obs)
         return obs
     
+    def get_char_obs_size(self):
+        # number of features in the observations of the character's state,
+        # which are the leading features of the observations
+        dof_size = self._kin_char_model.get_dof_size()
+        root_pos = torch.zeros([1, 3], device=self._device)
+        root_rot = torch.tensor([[0.0, 0.0, 0.0, 1.0]], device=self._device)
+        dof_pos = torch.zeros([1, dof_size], device=self._device)
+        joint_rot = self._kin_char_model.dof_to_rot(dof_pos)
+
+        if (self._has_key_bodies()):
+            key_pos = torch.zeros([1, len(self._key_body_ids), 3], device=self._device)
+        else:
+            key_pos = torch.zeros([0], device=self._device)
+
+        obs = compute_char_obs(root_pos=root_pos,
+                               root_rot=root_rot, 
+                               root_vel=root_pos,
+                               root_ang_vel=root_pos,
+                               joint_rot=joint_rot,
+                               dof_vel=dof_pos,
+                               key_pos=key_pos,
+                               global_obs=self._global_obs,
+                               root_height_obs=self._root_height_obs)
+        return obs.shape[-1]
+
     def _reset_envs(self, env_ids):
         super()._reset_envs(env_ids)
 
@@ -317,6 +344,8 @@ class CharEnv(sim_env.SimEnv):
 
     def _apply_action(self, actions):
         char_id = self._get_char_id()
+        if (self._action_noise_std > 0.0):
+            actions = actions + self._action_noise_std * torch.randn_like(actions)
         clip_action = torch.minimum(torch.maximum(actions, self._action_bound_low), self._action_bound_high)
         self._engine.set_cmd(char_id, clip_action)
         return
