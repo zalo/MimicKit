@@ -1,0 +1,51 @@
+name: Deploy Web Demo to GitHub Pages
+
+# Deploys the demos of this branch (web/smp.html) on top of the demo of the default branch (web/index.html),
+# so that both are served from the same site.
+on:
+  push:
+    branches: [gpc-robust-web-demo]
+    paths: ['web/**', '.github/workflows/deploy-pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ovphysx-engine
+          path: _base
+          sparse-checkout: web
+
+      - name: Assemble site
+        run: |
+          mkdir _site
+          cp -r _base/web/. _site/
+          cp -r web/. _site/
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v4
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

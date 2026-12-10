@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MimicKit web demos</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem;background:#111;color:#ddd}a{color:#8cf}li{margin:.4rem 0}small{color:#999}</style></head>
+<body>
+<h1>MimicKit web demos</h1>
+<p>Physics-based characters running in the browser (PhysX WASM, ONNX Runtime, three.js). Steer with WASD or the arrow keys, Shift runs.</p>
+<h2>GPC steering</h2>
+<ul>
+<li><a href="smp.html?mode=gpc_robust3">Robust MLP, randomized physics</a> <small>P pushes, K knocks down; it gets up</small></li>
+<li><a href="smp.html?mode=gpc_robust2">Robust MLP, knock-downs</a></li>
+<li><a href="smp.html?mode=gpc_robust">Robust MLP</a></li>
+<li><a href="smp.html?mode=gpc_mlp">Distilled MLP</a></li>
+<li><a href="smp.html?mode=gpc">Adapter on the transformer prior</a></li>
+</ul>
+<h2>Spin kick</h2>
+<ul>
+<li><a href="smp.html?mode=spinkick_robust">Trained with randomized physics</a></li>
+<li><a href="smp.html?mode=spinkick">Pretrained</a></li>
+</ul>
+<h2>SMP tasks</h2>
+<ul>
+<li><a href="smp.html?mode=location">Location</a></li>
+<li><a href="smp.html?mode=steering">Steering</a></li>
+<li><a href="smp.html?mode=dodgeball">Dodgeball</a></li>
+</ul>
+<h2>Other</h2>
+<ul><li><a href="index.html">ASE sword and shield</a></li></ul>
+</body></html>
